@@ -16,3 +16,4 @@ __pycache__/
 /HANDOVER.md
 /python/build/
 *.egg-info/
+/wii_detour/hook.o
