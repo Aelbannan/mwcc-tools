@@ -65,3 +65,23 @@ Filter to a single function:
   trace_path=/tmp/CfObjectPoint.trace \
   function=CfObjectPoint
 ```
+
+## Wii/1.1: PCode, colouring methods and the converter
+
+On Wii/1.1 the hook also prints each function's PCode inside `ra.before`/`ra.after`
+(`ra.block`, `ra.i` with operands, source `line=`) and real `sc.i` operands, read from the
+block list at `0x0077520C` (layout in `hook.c`). `capture.py` then rewrites the raw trace so
+the GC-model analyses read it correctly (Wii/1.1 only):
+
+- `ra.select` masks become the volatile pool plus the saved registers already in use
+  (GPR r0/r3–r12, FPR f0–f13, CR cr0/cr1/cr5–cr7).
+- `ra.node` flag 0x02 (Wii: active) is cleared; on GC it means removed from simplify.
+- CFG edges (shared 16-byte records without a target) become `succ=`.
+- Lines from inlined header files are zeroed, keeping the function's own file.
+- Opcodes are renumbered by mnemonic into Wii/1.0RC1's table (`wop=` keeps the
+  original). mwcc-wii-1.1's `pcode-opcodes.json` is shifted: its record *i* is opcode *i*+9.
+
+A `--unit` capture writes `PREFIX.trace/.o/.source/.manifest.json` (version `Wii_1_0RC1`,
+target asm from `build/*/asm`), so a `serve` session can `trace.load {"load": PREFIX}` and run
+`trace.verify`, `trace.target`, `trace.search` and `trace.realize`. Realize's candidates
+must be compiled with the project's own build (hexdiff); `experiment.run` has no Wii/1.1 oracle.

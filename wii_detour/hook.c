@@ -86,9 +86,30 @@ struct HookConfig {
     /* IGNode layout parameters. */
     uint32_t node_stride;    /* 0x20 on Wii, 0x1E on GC/3.0a5.2 */
     uint32_t off_first_edge; /* 0x1C on Wii, 0x1A on GC/3.0a5.2 */
+    /* PCode block-list head (0 = PCode records not supported for this binary). */
+    uint32_t addr_block_list;
 };
 
-_Static_assert(sizeof(struct HookConfig) == 160, "HookConfig must match patch_pe.py pack_config (<40I)");
+_Static_assert(sizeof(struct HookConfig) == 164, "HookConfig must match patch_pe.py pack_config (<41I)");
+
+/*
+ * Wii PCode layout (mwcc-wii-1.1 docs/WII_1_1_{SCHEDULER,SCHED_CORE,ALLOC_GRAPH}.md):
+ *   PCodeBlock: +0x00 next, +0x0C predecessor / +0x10 successor edge lists,
+ *               +0x14 first insn, +0x18 last insn, +0x1C index, +0x24 weight,
+ *               +0x28 insn count, +0x2A flags (same offsets as GC).
+ *   PCode:      +0x00 next, +0x04 prev, +0x08 block, +0x0C flags,
+ *               +0x20 source position (+0x00 file, +0x04 offset, +0x08 line), +0x28 opcode,
+ *               +0x2A operand count, +0x2C operands (stride 0x0E).
+ *   Operand:    +0x00 kind, +0x01 class, +0x02 effect word, +0x04 register word;
+ *               the first 12 bytes line up with the GC trace operand, so they are
+ *               emitted as-is.
+ */
+#define WII_INSN_FLAGS 0x0C
+#define WII_INSN_OPCODE 0x28
+#define WII_INSN_ARGN 0x2A
+#define WII_INSN_ARGS 0x2C
+#define WII_ARG_STRIDE 0x0E
+#define WII_TRACE_ARG_BYTES 12
 
 __attribute__((section(".data")))
 struct HookConfig g_cfg = { 0x4B4F4F48u };
@@ -314,6 +335,85 @@ static const char *read_link_name(uint32_t obj) {
     return (const char *)(uintptr_t)(rec + 0x0A);
 }
 
+static void put_insn(const char *tag, uint32_t insn) {
+    uint16_t op = *(const uint16_t *)(uintptr_t)(insn + WII_INSN_OPCODE);
+    uint16_t argn = *(const uint16_t *)(uintptr_t)(insn + WII_INSN_ARGN);
+    uint32_t flags = *(const uint32_t *)(uintptr_t)(insn + WII_INSN_FLAGS);
+    if (argn > 64) argn = 0; /* defensive: never walk a garbage count */
+    put_str(tag);
+    put_str(" p=");
+    put_hex(insn);
+    put_str(" op=");
+    put_u32((uint32_t)op);
+    put_str(" flags=");
+    put_hex(flags);
+    put_str(" n=");
+    put_u32((uint32_t)argn);
+    /* +0x20: source position {+0x00 file, +0x04 offset, +0x08 line}. */
+    uint32_t pos = *(const uint32_t *)(uintptr_t)(insn + 0x20);
+    if (pos) {
+        put_str(" line=");
+        put_i32(*(const int32_t *)(uintptr_t)(pos + 0x08));
+        put_str(" lfile=");
+        put_hex(*(const uint32_t *)(uintptr_t)(pos + 0x00));
+    }
+    put_str(" ops=");
+    for (uint32_t a = 0; a < argn; a++) {
+        uint32_t arg = insn + WII_INSN_ARGS + a * WII_ARG_STRIDE;
+        for (uint32_t b = 0; b < WII_TRACE_ARG_BYTES; b++) {
+            put_hex2(*(const uint8_t *)(uintptr_t)(arg + b));
+        }
+        if (a + 1 < argn) put_ch(' ');
+    }
+    put_ch('\n');
+}
+
+static void emit_pcode_blocks(void) {
+    if (!g_cfg.addr_block_list) return;
+    uint32_t blk = *(const uint32_t *)(uintptr_t)g_cfg.addr_block_list;
+    uint32_t bguard = 0;
+    while (blk != 0 && bguard++ < 65536) {
+        put_str("ra.block p=");
+        put_hex(blk);
+        put_str(" index=");
+        put_i32(*(const int32_t *)(uintptr_t)(blk + 0x1C));
+        put_str(" weight=");
+        put_i32(*(const int32_t *)(uintptr_t)(blk + 0x24));
+        put_str(" flags=");
+        put_hex((uint32_t)*(const uint16_t *)(uintptr_t)(blk + 0x2A));
+        /* Wii CFG edges are shared 0x10-byte records: +0x04 next in the source's
+         * successor list, +0x08 next in the target's predecessor list, +0x0C
+         * source block; the target is not stored.  Emit successor edge ids and
+         * predecessor edge:source pairs; capture.py inverts them into succ=. */
+        put_str(" sedge=");
+        uint32_t edge = *(const uint32_t *)(uintptr_t)(blk + 0x10);
+        uint32_t eguard = 0;
+        while (edge != 0 && eguard++ < 4096) {
+            put_hex(edge);
+            put_ch(',');
+            edge = *(const uint32_t *)(uintptr_t)(edge + 0x04);
+        }
+        put_str(" pedge=");
+        edge = *(const uint32_t *)(uintptr_t)(blk + 0x0C);
+        eguard = 0;
+        while (edge != 0 && eguard++ < 4096) {
+            put_hex(edge);
+            put_ch(':');
+            put_hex(*(const uint32_t *)(uintptr_t)(edge + 0x0C));
+            put_ch(',');
+            edge = *(const uint32_t *)(uintptr_t)(edge + 0x08);
+        }
+        put_str(" succ=\n");
+        uint32_t insn = *(const uint32_t *)(uintptr_t)(blk + 0x14);
+        uint32_t iguard = 0;
+        while (insn != 0 && iguard++ < 65536) {
+            put_insn("ra.i", insn);
+            insn = *(const uint32_t *)(uintptr_t)(insn + 0x00);
+        }
+        blk = *(const uint32_t *)(uintptr_t)(blk + 0x00);
+    }
+}
+
 static void emit_func_marker(const char *tag, void *func_obj) {
     uint32_t orig = (uint32_t)(uintptr_t)func_obj;
     uint32_t canon = resolve_canonical_obj(orig);
@@ -327,7 +427,9 @@ static void emit_func_marker(const char *tag, void *func_obj) {
     put_str_safe(link ? link : base, 512);
     put_str(" obj=");
     put_hex(canon);
-    put_str("\nra.end\n");
+    put_ch('\n');
+    emit_pcode_blocks();
+    put_str("ra.end\n");
 }
 
 __attribute__((cdecl))
@@ -758,7 +860,8 @@ __attribute__((cdecl))
 void hook_schedule_block(void *block) {
     ensure_init();
     FnScheduleBlock orig = (FnScheduleBlock)(uintptr_t)g_cfg.orig_schedule_block;
-    if (g_init_state <= 0 || !g_trace_schedule || block == (void *)0) {
+    /* Records use the Wii PCode layout; GC/3.0a5.2 is not mapped. */
+    if (g_init_state <= 0 || !g_trace_schedule || block == (void *)0 || g_cfg.compiler_id == 3) {
         orig(block);
         return;
     }
@@ -775,20 +878,12 @@ void hook_schedule_block(void *block) {
     put_u32(is_virt);
     put_ch('\n');
 
-    /* Pre-schedule instruction list (PCodeBlock+0x18 -> PCode+0x04 next) */
-    uint32_t insn = *(const uint32_t *)(uintptr_t)(blk_va + 0x18);
+    /* Pre-schedule instruction list: PCodeBlock+0x14 first insn, PCode+0x00 next. */
+    uint32_t insn = *(const uint32_t *)(uintptr_t)(blk_va + 0x14);
     uint32_t guard = 0;
     while (insn != 0 && guard < 4096) {
-        uint16_t op = *(const uint16_t *)(uintptr_t)(insn + 0x02);
-        uint32_t flags = *(const uint32_t *)(uintptr_t)(insn + 0x0C);
-        put_str("sc.i p=");
-        put_hex(insn);
-        put_str(" op=");
-        put_u32((uint32_t)op);
-        put_str(" flags=");
-        put_hex(flags);
-        put_str(" n=0 ops=\n");
-        insn = *(const uint32_t *)(uintptr_t)(insn + 0x04);
+        put_insn("sc.i", insn);
+        insn = *(const uint32_t *)(uintptr_t)(insn + 0x00);
         guard++;
     }
 
@@ -796,14 +891,14 @@ void hook_schedule_block(void *block) {
 
     /* Post-schedule instruction order */
     put_str("sc.after order=");
-    insn = *(const uint32_t *)(uintptr_t)(blk_va + 0x18);
+    insn = *(const uint32_t *)(uintptr_t)(blk_va + 0x14);
     guard = 0;
     uint32_t first = 1;
     while (insn != 0 && guard < 4096) {
         if (!first) put_ch(',');
         first = 0;
         put_hex(insn);
-        insn = *(const uint32_t *)(uintptr_t)(insn + 0x04);
+        insn = *(const uint32_t *)(uintptr_t)(insn + 0x00);
         guard++;
     }
     put_ch('\n');

@@ -84,6 +84,8 @@ class CompilerProfile:
     # IGNode layout
     node_stride: int
     off_first_edge: int
+    # PCode block-list head (0 = no ra.block/ra.i records)
+    addr_block_list: int = 0
 
 
 PROFILES: dict[str, CompilerProfile] = {
@@ -137,6 +139,7 @@ PROFILES: dict[str, CompilerProfile] = {
         addr_inline_threshold=0x0072D066,
         node_stride=0x20,
         off_first_edge=0x1C,
+        addr_block_list=0x0077520C,
     ),
     "edc130f6843d61f1374d071c820bcc5bf20acb7cc50733bd95bb189636214e54": CompilerProfile(
         name="Wii/1.0a",
@@ -388,7 +391,7 @@ def link_elf_flat(obj_path: Path, base_va: int) -> tuple[bytearray, int, dict[st
 
 def pack_config(p: CompilerProfile) -> bytes:
     return struct.pack(
-        "<40I",
+        "<41I",
         0x4B4F4F48,  # magic 'HOOK'
         p.compiler_id,
         p.iat_get_env_strings,
@@ -429,6 +432,7 @@ def pack_config(p: CompilerProfile) -> bytes:
         p.addr_inline_threshold,
         p.node_stride,
         p.off_first_edge,
+        p.addr_block_list,
     )
 
 

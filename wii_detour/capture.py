@@ -69,6 +69,152 @@ def backfill_mangled_names(raw_trace: str) -> str:
     return "\n".join(out) + ("\n" if out else "")
 
 
+# Wii/1.1's select hook reports the class's *reserved/used* register row
+# (e.g. GPR 0x2006 = r1, r2, r13), but `oracle.analyze` reads `mask=` as the
+# colours select may take: the volatile pool plus the callee-saved registers
+# already claimed (mwcc-wii-1.1 tools/coloring_model.py INITIAL_COLORS).
+_WII_VOLATILE_POOL = {
+    4: (1 << 0) | sum(1 << r for r in range(3, 13)),  # GPR: r0, r3..r12
+    3: (1 << 14) - 1,                                  # FPR: f0..f13
+    1: 0b11100011,                                     # CR: cr0, cr1, cr5..cr7
+}
+_WII_SAVED_BITS = {
+    4: 0xFFFFC000,  # r14 .. r31
+    3: 0xFFFFC000,  # f14 .. f31
+    1: 0b00011100,  # cr2 .. cr4
+}
+
+
+def normalize_select_masks(raw_trace: str) -> str:
+    out = []
+    for ln in raw_trace.splitlines():
+        if ln.startswith("ra.select "):
+            parts = ln.split(" ")
+            cls = None
+            for p in parts:
+                if p.startswith("cls="):
+                    cls = int(p[4:])
+            if cls in _WII_VOLATILE_POOL:
+                pool = _WII_VOLATILE_POOL[cls]
+                for i, p in enumerate(parts):
+                    if p.startswith("mask=") or p.startswith("after="):
+                        key, val = p.split("=", 1)
+                        m = int(val, 16)
+                        parts[i] = f"{key}={pool | (m & _WII_SAVED_BITS[cls]):x}"
+                ln = " ".join(parts)
+        elif ln.startswith("ra.node "):
+            # Wii node flags: 0x02 marks an active node (GC uses it for a
+            # removed one); 0x04 is coalesced on both.  Clear 0x02 so the
+            # GC simplify replay keeps active nodes.
+            ln = re.sub(r" flags=([0-9a-fA-F]+)",
+                        lambda m: f" flags={int(m.group(1), 16) & ~0x2:x}", ln, count=1)
+        out.append(ln)
+    return "\n".join(out) + ("\n" if raw_trace.endswith("\n") else "")
+
+
+# Wii/1.1 PCode names.  mwcc-wii-1.1's pcode-opcodes.json starts at GC's
+# BFLR (opcode 9): its record i names opcode i + 9 (checked against decoded
+# operands: lbz 21, lwz 34, addi 63, cmpi 82, lfs 143, stfs 151, psq_l 410,
+# psq_st 414, ps_muls0 444).  Opcodes 0..8 are the GC branch heads.
+_WII_OPCODE_JSON = Path("/Users/ahmed/projects/mwcc-wii-1.1/build/WII_1_1/pcode-opcodes.json")
+_WII_OPCODE_SHIFT = 9
+_WII_BRANCH_HEADS = ["b", "bl", "bc", "bclr", "bcctr", "bt", "btlr", "btctr", "bf"]
+
+
+_RC1_PCODEINFO = Path(__file__).resolve().parent.parent / "gc2" / "include" / "compiler" / "PCodeInfo.h"
+
+
+def _rc1_opcode_numbers() -> dict[str, int]:
+    numbers: dict[str, int] = {}
+    try:
+        text = _RC1_PCODEINFO.read_text()
+    except OSError:
+        return numbers
+    for m in re.finditer(r"^\s*PC_(\w+) = (\d+)", text, re.M):
+        numbers.setdefault(m.group(1).lower(), int(m.group(2)))
+    return numbers
+
+
+def _wii_opcode_names() -> dict[int, str]:
+    names = dict(enumerate(_WII_BRANCH_HEADS))
+    try:
+        table = json.loads(_WII_OPCODE_JSON.read_text())["opcodes"]
+    except (OSError, ValueError, KeyError):
+        return names
+    for rec in table:
+        names[rec["opcode"] + _WII_OPCODE_SHIFT] = rec["mnemonic"].lower()
+    return names
+
+
+def resolve_wii_pcode(raw_trace: str) -> str:
+    """Fill ra.block succ= from the hook's edge lists, renumber opcodes into
+    Wii/1.0RC1's table and prepend pc.opcode names.
+
+    Wii CFG edges do not store their target: the hook prints each block's
+    successor edge ids (sedge=) and its predecessor edges as edge:source
+    (pedge=).  An edge in block T's predecessor list targets T.
+    """
+    lines = raw_trace.splitlines()
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        if not ln.startswith(("ra.before ", "ra.after ")):
+            out.append(ln)
+            i += 1
+            continue
+        j = i
+        while j < len(lines) and lines[j] != "ra.end":
+            j += 1
+        chunk = lines[i:j]
+        target: dict[str, str] = {}
+        for c in chunk:
+            if c.startswith("ra.block "):
+                f = dict(t.split("=", 1) for t in c.split()[1:] if "=" in t)
+                for item in filter(None, f.get("pedge", "").split(",")):
+                    target[item.split(":", 1)[0]] = f["p"]
+        # Inlined header code carries its own file: keep the lines of the
+        # function's dominant file only (realize maps them into its body).
+        files: dict[str, int] = {}
+        for c in chunk:
+            m = re.search(r" lfile=(\w+)", c) if c.startswith("ra.i ") else None
+            if m:
+                files[m.group(1)] = files.get(m.group(1), 0) + 1
+        home = max(files, key=files.get) if files else None
+        for c in chunk:
+            if c.startswith("ra.i "):
+                m = re.search(r" lfile=(\w+)", c)
+                if m and m.group(1) != home:
+                    c = re.sub(r" line=-?\d+", " line=0", c, count=1)
+            elif c.startswith("ra.block ") and " sedge=" in c:
+                f = dict(t.split("=", 1) for t in c.split()[1:] if "=" in t)
+                succ = [target[e] for e in filter(None, f.get("sedge", "").split(",")) if e in target]
+                c = re.sub(r" succ=\S*", "", c) + " succ=" + "".join(s + "," for s in succ)
+            out.append(c)
+        i = j
+    # mwcc-tools names opcodes by compiler version and has no Wii/1.1 table;
+    # Wii/1.0RC1's (gc2 PCodeInfo.h) holds every Gekko/Broadway mnemonic under
+    # other numbers.  Renumber each instruction into it by mnemonic, keeping
+    # the compiler's own number as wop=, so the trace loads as Wii_1_0RC1.
+    names = _wii_opcode_names()
+    rc1 = _rc1_opcode_numbers()
+    seen: dict[int, str] = {}
+
+    def renumber(m: re.Match[str]) -> str:
+        op = int(m.group(1))
+        name = names.get(op)
+        new = rc1.get(name) if name else None
+        if new is None:
+            return m.group(0)
+        seen[new] = name
+        return f" op={new} wop={op}"
+
+    out = [re.sub(r" op=(\d+)", renumber, ln, count=1) if ln.startswith(("ra.i ", "sc.i ")) else ln
+           for ln in out]
+    header = [f"pc.opcode op={op} rank=0 name={name}" for op, name in sorted(seen.items())]
+    return "\n".join(header + out) + ("\n" if raw_trace.endswith("\n") else "")
+
+
 def parse_xenoblade_ninja_unit(repo_root: Path, unit: str) -> tuple[str, Path, list[str]]:
     """Extract (compiler_version, src_rel_path, cflags) for a unit from build.ninja."""
     ninja_path = repo_root / "build.ninja"
@@ -253,6 +399,8 @@ def main() -> int:
 
         raw_trace = (td_path / "raw.trace").read_text(errors="replace") if (td_path / "raw.trace").exists() else ""
         clean_trace = backfill_mangled_names(raw_trace)
+        if mw_ver == "Wii/1.1":  # register pools, node flags and opcode table are Wii/1.1's
+            clean_trace = resolve_wii_pcode(normalize_select_masks(clean_trace))
         args.out_trace.parent.mkdir(parents=True, exist_ok=True)
         args.out_trace.write_text(clean_trace)
 
@@ -260,6 +408,26 @@ def main() -> int:
         if args.out_obj:
             args.out_obj.parent.mkdir(parents=True, exist_ok=True)
             args.out_obj.write_bytes(det_bytes)
+        if args.unit and args.out_trace.suffix == ".trace":
+            # A saved trace trace.load can open: PREFIX.trace/.o/.source/.manifest.json.
+            prefix = args.out_trace.with_suffix("")
+            prefix.with_suffix(".o").write_bytes(det_bytes)
+            src_text = (args.project / src_rel).read_text(errors="replace")
+            prefix.with_suffix(".source").write_text(src_text)
+            unit_clean = args.unit.removesuffix(".o")
+            asm = sorted(args.project.glob(f"build/*/asm/{unit_clean}.s"))
+            compilation = {
+                "version": "Wii_1_0RC1" if mw_ver == "Wii/1.1" else mw_ver.replace("/", "_").replace(".", "_"),
+                "compiler": mw_ver,
+                "source": str((args.project / src_rel).resolve()),
+                "object_sha256": hashlib.sha256(det_bytes).hexdigest(),
+                "source_sha256": hashlib.sha256(src_text.encode()).hexdigest(),
+            }
+            if asm:
+                compilation["target_asm"] = str(asm[0].resolve())
+            prefix.with_suffix(".manifest.json").write_text(json.dumps(
+                {"format_version": 1, "compilation": compilation,
+                 "trace_sha256": hashlib.sha256(clean_trace.encode()).hexdigest()}, indent=1))
 
         parity_msg = ""
         if args.verify_parity:
@@ -289,6 +457,8 @@ def main() -> int:
 
     if args.analyze:
         cmd = [str(MWCC_TOOLS_BIN), "call", "oracle.analyze", f"trace_path={args.out_trace}"]
+        if mw_ver == "Wii/1.1":
+            cmd.append("version=Wii_1_0RC1")  # opcode numbering, see resolve_wii_pcode
         if args.function:
             cmd.append(f"function={args.function}")
         an = subprocess.run(cmd, capture_output=True, text=True)
