@@ -86,6 +86,9 @@ class CompilerProfile:
     off_first_edge: int
     # PCode block-list head (0 = no ra.block/ra.i records)
     addr_block_list: int = 0
+    # Backend pass call sites logged as `ra.pass`: (call site VA, expected callee VA, pass name). Names with `?`
+    # are inferred from the call sequence (gc2 GlobalOptimizer.c) and file anchors, not confirmed.
+    pass_sites: tuple[tuple[int, int, str], ...] = ()
 
 
 PROFILES: dict[str, CompilerProfile] = {
@@ -140,6 +143,63 @@ PROFILES: dict[str, CompilerProfile] = {
         node_stride=0x20,
         off_first_edge=0x1C,
         addr_block_list=0x0077520C,
+        pass_sites=(
+            (0x0046C120, 0x0059F7C0, "stmt"),
+            (0x0046C960, 0x005B83F0, "globallyoptimizepcode"),
+            (0x0046C988, 0x005B8960, "peepholemergeblocks"),
+            (0x0046C9D0, 0x005B8DA0, "eliminatedeadpcode"),
+            (0x0046CC44, 0x005BB930, "scheduleinstructions"),
+            (0x0046CC56, 0x005BC790, "peepholeoptimizeforward"),
+            (0x0046CC6A, 0x005B8840, "peepholeoptimizeearly"),
+            (0x0046CC80, 0x005BFA60, "fn_5BFA60"),
+            (0x005B840A, 0x005B8960, "peepholemergeblocks"),
+            (0x005B8414, 0x005BC790, "peepholeoptimizeforward"),
+            (0x005B841E, 0x00649E00, "propagatecopyinstructions"),
+            (0x005B842D, 0x005B8840, "peepholeoptimizeearly"),
+            (0x005B8454, 0x005B84B0, "optimizelevel4"),
+            (0x005B846F, 0x005BC790, "peepholeoptimizeforward"),
+            (0x005B8479, 0x00649E00, "propagatecopyinstructions"),
+            (0x005B84B8, 0x005B96C0, "removecommonsubexpressions"),
+            (0x005B84BE, 0x0064AC50, "propagateconstants"),
+            (0x005B84C6, 0x00649E00, "propagatecopyinstructions"),
+            (0x005B84D8, 0x0064A170, "propagateaddinstructions"),
+            (0x005B84E0, 0x00648600, "findloopsinflowgraph"),
+            (0x005B84E8, 0x0064D930, "computeusedefchains"),
+            (0x005B84F8, 0x00648350, "analyzeloopsinflowgraph"),
+            (0x005B8502, 0x0064F0C0, "moveloopinvariantcode"),
+            (0x005B850A, 0x0064D930, "computeusedefchains"),
+            (0x005B8516, 0x006518F0, "analyzeForCountableLoops"),
+            (0x005B851C, 0x00652A40, "strengthreduceloops"),
+            (0x005B852E, 0x00655490, "optimizeloops"),
+            (0x005B853F, 0x00649E00, "propagatecopyinstructions"),
+            (0x005B8547, 0x0064A170, "propagateaddinstructions"),
+            (0x005B8559, 0x00649E00, "propagatecopyinstructions"),
+            (0x005B8560, 0x0064AC50, "propagateconstants"),
+            (0x005B856F, 0x006581E0, "deletedeadloads?"),
+            (0x005B8581, 0x00649E00, "propagatecopyinstructions"),
+            (0x005B8589, 0x0064A170, "propagateaddinstructions"),
+            (0x005B858F, 0x00655690, "changearraytoregisters?"),
+            (0x005B85AD, 0x005B8960, "peepholemergeblocks"),
+            (0x005B85B7, 0x005BC790, "peepholeoptimizeforward"),
+            (0x005B85C0, 0x005B96C0, "removecommonsubexpressions"),
+            (0x005B85DC, 0x006582F0, "vectorarraystoregs"),
+            (0x005B85E8, 0x00649E00, "propagatecopyinstructions"),
+            (0x005B85F2, 0x00649E00, "propagatecopyinstructions"),
+            (0x005B85FB, 0x00648600, "findloopsinflowgraph"),
+            (0x005B8610, 0x0064D930, "computeusedefchains"),
+            (0x005B8621, 0x00654880, "fn_654880"),
+            (0x005B8637, 0x00470270, "fn_470270"),
+            (0x005B8641, 0x00470270, "fn_470270"),
+            (0x005B8649, 0x00649E00, "propagatecopyinstructions"),
+            (0x005B865F, 0x0064D930, "computeusedefchains"),
+            (0x005B8673, 0x00649E00, "propagatecopyinstructions"),
+            (0x005B8690, 0x0064AC50, "propagateconstants"),
+            (0x005B86A5, 0x00649E00, "propagatecopyinstructions"),
+            (0x005B86B4, 0x00649E00, "propagatecopyinstructions"),
+            (0x005B86C3, 0x00648350, "analyzeloopsinflowgraph"),
+            (0x005B86C9, 0x0064F0C0, "moveloopinvariantcode"),
+            (0x005B86D1, 0x005B96C0, "removecommonsubexpressions"),
+        ),
     ),
     "edc130f6843d61f1374d071c820bcc5bf20acb7cc50733bd95bb189636214e54": CompilerProfile(
         name="Wii/1.0a",
@@ -583,6 +643,19 @@ def patch_pe(src_exe: Path, dst_exe: Path, rebuild_hook: bool = False) -> Compil
         exports["hook_inline_cost"],
         "inline_cost",
     )
+
+    if prof.pass_sites:
+        slot_size = 36  # struct PassSite in hook.c: orig, site, char name[28]
+        table_off = exports["g_pass_sites"] - hook_va
+        if struct.unpack_from("<I", progbits, table_off)[0] != 0x53534150:
+            raise RuntimeError("g_pass_sites magic mismatch in linked hook.o")
+        if len(prof.pass_sites) > 64:
+            raise RuntimeError("more pass sites than hook.c PASS_SLOTS")
+        for slot, (site, callee, name) in enumerate(prof.pass_sites):
+            encoded = name.encode()[:27]
+            struct.pack_into("<II28s", progbits, table_off + slot * slot_size, callee, site, encoded)
+            patch_call(site, callee, exports[f"hook_pass_{slot}"], f"pass {name}")
+        raw[hook_raw_off : hook_raw_off + len(progbits)] = progbits
 
     dst_exe.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".mwcceppc_", suffix=".tmp", dir=str(dst_exe.parent))

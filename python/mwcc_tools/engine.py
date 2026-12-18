@@ -248,6 +248,19 @@ class Trace:
     def force(self, function, class_=None, wants=None, text=False):
         return self._call('trace.force', function, class_, wants=wants or {}, text=text)
 
+    def why(self, function, class_=None, wants=None, text=False):
+        """Whether any select order of the graph gives the target's colours (`feasible`): if so, what each wrong
+        node must be coloured after (`requirements`); if not, the nodes no order colours (`stuck`, `blocked`)."""
+        return self._call('trace.why', function, class_, wants=wants or {}, text=text)
+
+    def nodes(self, function, nodes=None, class_=None, wants=None, text=False):
+        """Each node's provenance (default: the wrong ones): variable, degree, cost, coalescing, defining PCode
+        with source lines, our colour and the target's."""
+        params = dict(wants=wants or {}, text=text)
+        if nodes is not None:
+            params['nodes'] = [int(v) for v in nodes]
+        return self._call('trace.nodes', function, class_, **params)
+
     def replay(self, function, edits, class_=None, wants=None, text=False):
         return self._call('trace.replay', function, class_, edits=list(edits), wants=wants or {}, text=text)
 

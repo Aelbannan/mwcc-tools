@@ -100,13 +100,20 @@ pub struct Block {
     pub instructions: Vec<Instruction>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Node {
     pub pointer: String,
     pub degree: i32,
     pub flags: u32,
     pub color: i32,
     pub neighbors: Vec<u32>,
+    /// The variable the node holds (`oname=`: a named local or argument, or an `@` temporary), where the trace
+    /// names it (Wii/1.1 detour traces).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The compiler's spill cost (`cost=`), where the trace gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<i32>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -123,6 +130,9 @@ pub struct Round {
     pub colors: BTreeMap<u32, (i32, u32)>,
     /// ra.select's order is a legacy report contract (not necessarily numeric).
     pub color_order: Vec<u32>,
+    /// Each coalesced node and the node it was coalesced into (`mw.pool`'s `coal=`, Wii/1.1 detour traces).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub coalesced: BTreeMap<u32, u32>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -136,6 +146,68 @@ pub struct ScheduledBlock {
     pub after: Vec<String>,
 }
 
+/// A backend step about to run (`ra.pass`, Wii detour): its name, call site and the virtual register counters
+/// per class (`counters[class]`, the next free number) at that point. `stmt` steps are statements about to
+/// be generated, with their source line.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PassMark {
+    pub name: String,
+    pub site: u32,
+    pub counters: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+}
+
+/// Which step created a virtual register, from the [`PassMark`]s before its allocation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "step", rename_all = "snake_case")]
+pub enum Provenance {
+    /// Numbered before the first statement: parameters, locals and inlined functions' locals.
+    Locals,
+    /// Created while generating the statement at this line.
+    Statement { line: Option<u32> },
+    /// Created by this backend pass.
+    Pass { name: String },
+    /// Created after the last mark (coloring: spill code).
+    Coloring,
+}
+
+impl Provenance {
+    pub fn text(&self) -> String {
+        match self {
+            Provenance::Locals => "locals (numbered before the first statement)".into(),
+            Provenance::Statement { line } => {
+                line.map_or("a statement".into(), |l| format!("statement at line {l}"))
+            }
+            Provenance::Pass { name } => format!("pass {name}"),
+            Provenance::Coloring => "coloring (spill code)".into(),
+        }
+    }
+}
+
+/// The step that created register V of CLASS (None without marks for that class).
+pub fn provenance(marks: &[PassMark], class: u8, v: u32) -> Option<Provenance> {
+    let counter = |m: &PassMark| m.counters.get(class as usize).copied();
+    if marks.iter().all(|m| counter(m).is_none()) {
+        return None;
+    }
+    let after = marks.iter().position(|m| counter(m).is_some_and(|c| c > v));
+    Some(match after {
+        Some(0) => Provenance::Locals,
+        None => Provenance::Coloring,
+        Some(j) => {
+            let m = &marks[j - 1];
+            if m.name == "stmt" {
+                Provenance::Statement { line: m.line }
+            } else {
+                Provenance::Pass {
+                    name: m.name.clone(),
+                }
+            }
+        }
+    })
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Snapshot {
     pub function: String,
@@ -145,6 +217,9 @@ pub struct Snapshot {
     pub frame: Option<Vec<Value>>,
     pub layout: Option<Value>,
     pub schedule: Vec<ScheduledBlock>,
+    /// Backend steps before coloring with the register counters at each (Wii detour `ra.pass`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub passes: Vec<PassMark>,
 }
 
 impl Snapshot {
@@ -161,6 +236,7 @@ impl Snapshot {
             frame: None,
             layout: None,
             schedule: vec![],
+            passes: vec![],
         }
     }
 }
@@ -296,6 +372,20 @@ fn pointer_index(pointers: &HashMap<String, u32>, pointer: &str) -> Result<u32> 
         .ok_or_else(|| anyhow!("unknown graph node pointer {pointer}"))
 }
 
+/// `coal=` pairs `V:PARENT` (each coalesced node and the node it was coalesced into).
+fn coalesced_pairs(text: &str) -> Result<BTreeMap<u32, u32>> {
+    list(text)
+        .iter()
+        .map(|pair| {
+            let (v, into) = pair.split_once(':').context("invalid coalesced pair")?;
+            Ok((
+                v.parse().context("invalid coalesced node")?,
+                into.parse().context("invalid coalesced parent")?,
+            ))
+        })
+        .collect()
+}
+
 /// Parse known allocation/scheduling/frame records strictly. Optional event
 /// families remain lossless records until their analysis modules consume them.
 pub fn parse(text: &str) -> Result<Trace> {
@@ -314,6 +404,7 @@ pub fn parse(text: &str) -> Result<Trace> {
     let mut layout: Option<Value> = None;
     let mut scheduled: Option<ScheduledBlock> = None;
     let mut schedule_pending = vec![];
+    let mut passes_pending: Vec<PassMark> = vec![];
     for record in &trace.records {
         // Keep line numbers on errors without panicking on malformed input.
         let result = (|| -> Result<()> {
@@ -332,6 +423,7 @@ pub fn parse(text: &str) -> Result<Trace> {
                         Snapshot::new(record.get("function")?.into(), record.fields.get("link"));
                     if is_before {
                         snapshot.schedule = std::mem::take(&mut schedule_pending);
+                        snapshot.passes = std::mem::take(&mut passes_pending);
                     }
                     block_pointers.clear();
                     current = Some((is_before, snapshot));
@@ -393,6 +485,14 @@ pub fn parse(text: &str) -> Result<Trace> {
                     });
                     round_pointers.clear();
                 }
+                // The detour prints the round's coalescing on `mw.pool`, right after its `ra.graph`.
+                "mw.pool" => {
+                    if let (Some(r), Some(c)) = (rounds.last_mut(), record.fields.get("coal"))
+                        && r.class == record.number::<u8>("cls")?
+                    {
+                        r.coalesced = coalesced_pairs(c)?;
+                    }
+                }
                 "ra.node" => {
                     let r = rounds.last_mut().context("node before graph")?;
                     let index = record.number("v")?;
@@ -405,6 +505,12 @@ pub fn parse(text: &str) -> Result<Trace> {
                             .iter()
                             .map(|x| x.parse().context("invalid neighbor"))
                             .collect::<Result<_>>()?,
+                        name: record.fields.get("oname").cloned(),
+                        cost: record
+                            .fields
+                            .get("cost")
+                            .map(|c| c.parse().context("invalid cost"))
+                            .transpose()?,
                     };
                     let pointer = node.pointer.clone();
                     ensure!(
@@ -562,6 +668,36 @@ pub fn parse(text: &str) -> Result<Trace> {
                             .push(block);
                     }
                 }
+                "ra.pass" => {
+                    let mark = PassMark {
+                        name: record.get("name")?.into(),
+                        site: record.hex("site")?,
+                        counters: list(record.get("v")?)
+                            .iter()
+                            .map(|c| c.parse().context("ra.pass invalid counter"))
+                            .collect::<Result<_>>()?,
+                        // 0: a line of another file (capture.py zeroes inlined headers' lines).
+                        line: record
+                            .fields
+                            .get("line")
+                            .map(|_| record.number::<i32>("line"))
+                            .transpose()?
+                            .filter(|l| *l > 0)
+                            .map(|l| l as u32),
+                    };
+                    // Counters only grow within a function: a smaller one starts another function's marks.
+                    let reset = passes_pending.last().is_some_and(|last: &PassMark| {
+                        mark.counters.iter().zip(&last.counters).any(|(a, b)| a < b)
+                    });
+                    // Marks inside a function's allocation (between ra.before and ra.after) belong to no function.
+                    let inside = current.is_some() || before.is_some();
+                    if reset || inside {
+                        passes_pending.clear();
+                    }
+                    if !inside {
+                        passes_pending.push(mark);
+                    }
+                }
                 kind if kind.starts_with("inl.") => trace.inliner.push(record.clone()),
                 _ => (),
             }
@@ -650,6 +786,64 @@ mod tests {
             assert!(parse(input).is_err(), "accepted {input}");
         }
     }
+    #[test]
+    fn pass_marks_attach_to_the_next_function_and_name_creators() {
+        let text = concat!(
+            "ra.pass name=stmt site=46c120 v=0,0,0,32,40 line=7 offset=10\n",
+            "ra.pass name=stmt site=46c120 v=0,0,0,32,43 line=8 offset=20\n",
+            "ra.pass name=globallyoptimizepcode site=46c960 v=0,0,0,32,45\n",
+            "ra.pass name=optimizeloops site=5b852e v=0,0,0,32,45\n",
+            "ra.pass name=colorinstructions site=0 v=0,0,0,32,47\n",
+            "ra.before function=f link=f\nra.end\nra.after function=f link=f\nra.end\n",
+        );
+        let trace = parse(text).unwrap();
+        let marks = &trace.allocations[0].before.passes;
+        assert_eq!(marks.len(), 5);
+        assert_eq!(marks[0].line, Some(7));
+        assert_eq!(marks[2].site, 0x46c960);
+        let created = |v| provenance(marks, 4, v).unwrap();
+        assert_eq!(created(39), Provenance::Locals);
+        assert_eq!(created(41), Provenance::Statement { line: Some(7) });
+        assert_eq!(created(44), Provenance::Statement { line: Some(8) });
+        assert_eq!(
+            created(45),
+            Provenance::Pass {
+                name: "optimizeloops".into()
+            }
+        );
+        assert_eq!(created(47), Provenance::Coloring);
+        assert_eq!(provenance(marks, 7, 1), None);
+        assert!(trace.allocations[0].after.passes.is_empty());
+    }
+
+    #[test]
+    fn coalescing_comes_from_the_pool_record_of_the_rounds_class() {
+        let text = concat!(
+            "ra.before function=f link=f\n",
+            "ra.graph cls=4 k=8 start=32 count=41\n",
+            "mw.pool cls=4 coal=40:35,36:3\n",
+            "mw.pool cls=3 coal=33:32\n",
+            "ra.end\nra.after function=f link=f\nra.end\n",
+        );
+        let trace = parse(text).unwrap();
+        let round = &trace.allocations[0].before.rounds[0];
+        assert_eq!(round.coalesced.get(&40), Some(&35));
+        assert_eq!(round.coalesced.get(&36), Some(&3));
+        assert_eq!(round.coalesced.len(), 2);
+    }
+
+    #[test]
+    fn stale_pass_marks_are_dropped() {
+        let text = concat!(
+            "ra.pass name=stmt site=46c120 v=0,0,0,32,90 line=3\n",
+            "ra.pass name=stmt site=46c120 v=0,0,0,32,40 line=0\n",
+            "ra.before function=f link=f\nra.end\nra.after function=f link=f\nra.end\n",
+        );
+        let marks = &parse(text).unwrap().allocations[0].before.passes;
+        assert_eq!(marks.len(), 1);
+        assert_eq!(marks[0].line, None);
+    }
+
     #[test]
     fn unknown_records_and_empty_values_survive() {
         let trace = parse("future.event text=a sentence with spaces empty=\n").unwrap();

@@ -414,6 +414,19 @@ static void emit_pcode_blocks(void) {
     }
 }
 
+#define PASS_SLOTS 64
+#define PASS_NAME_LEN 28
+
+struct PassSite {
+    uint32_t orig;
+    uint32_t site;
+    char name[PASS_NAME_LEN];
+};
+
+extern struct PassSite g_pass_sites[PASS_SLOTS];
+_Static_assert(sizeof(struct PassSite) == 36, "PASS_THUNK and patch_pe.py use a 36-byte PassSite");
+static void emit_pass(const char *name, uint32_t site, const uint32_t *args);
+
 static void emit_func_marker(const char *tag, void *func_obj) {
     uint32_t orig = (uint32_t)(uintptr_t)func_obj;
     uint32_t canon = resolve_canonical_obj(orig);
@@ -445,6 +458,7 @@ void hook_outer_driver(void *func_obj) {
     g_current_func_obj = func_obj;
     g_in_post_alloc = 0;
     g_sched_block_seq = 0;
+    if (g_pass_sites[0].site != 0) emit_pass("colorinstructions", 0, (const uint32_t *)0);
     emit_func_marker("ra.before", func_obj);
     flush_buf();
 
@@ -904,3 +918,78 @@ void hook_schedule_block(void *block) {
     put_ch('\n');
     flush_buf();
 }
+
+/*
+ * Optimizer pass provenance (`ra.pass`).
+ *
+ * patch_pe.py redirects each listed backend pass call site (CodeGen driver,
+ * globallyoptimizepcode, optimizelevel4) to one of the thunks below. A thunk
+ * saves every register, logs the pass about to run with the current virtual
+ * register counters (nextvirt[class], class 0..4), restores the registers and
+ * tail-jumps to the original callee with the caller's arguments and return
+ * address untouched. Registers numbered from one record's counter up to the
+ * next record's were created by the earlier pass; numbers below the first
+ * record's counter come from code generation.
+ */
+__attribute__((section(".data"), used))
+struct PassSite g_pass_sites[PASS_SLOTS] = { { 0x53534150u, 0, { 0 } } };
+
+static void emit_pass(const char *name, uint32_t site, const uint32_t *args) {
+    const uint32_t *counters = (const uint32_t *)(uintptr_t)g_cfg.addr_nextvirt;
+    put_str("ra.pass name=");
+    put_str_safe(name, PASS_NAME_LEN);
+    put_str(" site=");
+    put_hex(site);
+    put_str(" v=");
+    for (uint32_t c = 0; c < 5; c++) {
+        if (c) put_ch(',');
+        put_u32(counters[c]);
+    }
+    if (args) {
+        /* Statement markers: the callee's first argument points at the statement's source position. */
+        const uint32_t *pos = (const uint32_t *)(uintptr_t)args[0];
+        if (pos) {
+            /* source position: +0x00 file, +0x04 character offset, +0x08 line */
+            put_str(" lfile=");
+            put_hex(pos[0]);
+            put_str(" line=");
+            put_i32((int32_t)pos[2]);
+            put_str(" offset=");
+            put_u32(pos[1]);
+        }
+    }
+    put_ch('\n');
+}
+
+__attribute__((cdecl, used))
+void hook_pass_log(uint32_t slot, const uint32_t *args) {
+    ensure_init();
+    if (g_init_state <= 0 || slot >= PASS_SLOTS || g_pass_sites[slot].site == 0) return;
+    const char *name = g_pass_sites[slot].name;
+    int statement = name[0] == 's' && name[1] == 't' && name[2] == 'm' && name[3] == 't' && name[4] == 0;
+    emit_pass(name, g_pass_sites[slot].site, statement ? args : (const uint32_t *)0);
+}
+
+#define PASS_THUNK(n)                                         \
+    __asm__(".text\n"                                         \
+            ".globl hook_pass_" #n "\n"                       \
+            "hook_pass_" #n ":\n"                             \
+            "  pushal\n"                                      \
+            "  pushfl\n"                                      \
+            "  leal 40(%esp), %eax\n"                         \
+            "  pushl %eax\n"                                  \
+            "  pushl $" #n "\n"                               \
+            "  call hook_pass_log\n"                          \
+            "  addl $8, %esp\n"                               \
+            "  popfl\n"                                       \
+            "  popal\n"                                       \
+            "  jmp *(g_pass_sites + " #n " * 36)\n"              \
+            ".previous\n");
+PASS_THUNK(0) PASS_THUNK(1) PASS_THUNK(2) PASS_THUNK(3) PASS_THUNK(4) PASS_THUNK(5) PASS_THUNK(6) PASS_THUNK(7)
+PASS_THUNK(8) PASS_THUNK(9) PASS_THUNK(10) PASS_THUNK(11) PASS_THUNK(12) PASS_THUNK(13) PASS_THUNK(14) PASS_THUNK(15)
+PASS_THUNK(16) PASS_THUNK(17) PASS_THUNK(18) PASS_THUNK(19) PASS_THUNK(20) PASS_THUNK(21) PASS_THUNK(22) PASS_THUNK(23)
+PASS_THUNK(24) PASS_THUNK(25) PASS_THUNK(26) PASS_THUNK(27) PASS_THUNK(28) PASS_THUNK(29) PASS_THUNK(30) PASS_THUNK(31)
+PASS_THUNK(32) PASS_THUNK(33) PASS_THUNK(34) PASS_THUNK(35) PASS_THUNK(36) PASS_THUNK(37) PASS_THUNK(38) PASS_THUNK(39)
+PASS_THUNK(40) PASS_THUNK(41) PASS_THUNK(42) PASS_THUNK(43) PASS_THUNK(44) PASS_THUNK(45) PASS_THUNK(46) PASS_THUNK(47)
+PASS_THUNK(48) PASS_THUNK(49) PASS_THUNK(50) PASS_THUNK(51) PASS_THUNK(52) PASS_THUNK(53) PASS_THUNK(54) PASS_THUNK(55)
+PASS_THUNK(56) PASS_THUNK(57) PASS_THUNK(58) PASS_THUNK(59) PASS_THUNK(60) PASS_THUNK(61) PASS_THUNK(62) PASS_THUNK(63)

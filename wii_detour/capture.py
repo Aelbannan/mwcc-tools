@@ -181,6 +181,15 @@ def resolve_wii_pcode(raw_trace: str) -> str:
             if m:
                 files[m.group(1)] = files.get(m.group(1), 0) + 1
         home = max(files, key=files.get) if files else None
+        # The function's statement marks (ra.pass name=stmt) precede its ra.before: apply the same rule.
+        if ln.startswith("ra.before ") and home is not None:
+            k = len(out) - 1
+            while k >= 0 and out[k] != "ra.end":
+                if out[k].startswith("ra.pass "):
+                    m = re.search(r" lfile=(\w+)", out[k])
+                    if m and m.group(1) != home:
+                        out[k] = re.sub(r" line=-?\d+", " line=0", out[k], count=1)
+                k -= 1
         for c in chunk:
             if c.startswith("ra.i "):
                 m = re.search(r" lfile=(\w+)", c)
@@ -350,6 +359,8 @@ def main() -> int:
     ap.add_argument("--unit", help="Unit path from build.ninja (e.g. kyoshin/cf/CtrlAct)")
     ap.add_argument("--compiler", choices=sorted(COMPILER_MAP.keys()),
                     help="Override compiler version (required if --source is used without --unit)")
+    ap.add_argument("--detour-exe", type=Path,
+                    help="Detoured compiler to run instead of build/detour/<version>/mwcceppc.exe (e.g. a test build)")
     ap.add_argument("--source", type=Path, help="Standalone source file path (instead of --unit)")
     ap.add_argument("--cflags", default="-O4,p -proc gekko", help="Flags when using --source")
     ap.add_argument("--out-trace", type=Path, required=True, help="Output .trace file path")
@@ -382,7 +393,7 @@ def main() -> int:
     if mw_ver not in COMPILER_MAP:
         raise RuntimeError(f"Unsupported compiler {mw_ver!r}; supported: {sorted(COMPILER_MAP)}")
 
-    detour_exe = COMPILER_MAP[mw_ver]
+    detour_exe = args.detour_exe or COMPILER_MAP[mw_ver]
     stock_exe = args.project / "build" / "compilers" / mw_ver / "mwcceppc.exe"
     if not detour_exe.exists():
         raise RuntimeError(f"Detoured compiler not found at {detour_exe}; run patch_pe.py first")

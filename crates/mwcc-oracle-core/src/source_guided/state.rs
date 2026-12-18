@@ -64,6 +64,7 @@ pub fn snapshot(g: &Graph) -> Snapshot {
                             flags: n.flags,
                             color: n.color,
                             neighbors: n.recorded_neighbors.clone(),
+                            ..Default::default()
                         },
                     )
                 })
@@ -73,6 +74,7 @@ pub fn snapshot(g: &Graph) -> Snapshot {
         frame: None,
         layout: None,
         schedule: vec![],
+        passes: vec![],
     }
 }
 #[derive(Default)]

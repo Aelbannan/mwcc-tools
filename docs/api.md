@@ -539,6 +539,49 @@ Result:
 | `result` | `any` | **required** |
 | `text` | `[string]` |  |
 
+#### `trace.why`
+
+whether any select order of the graph gives the target's colours: if so, what each wrong node must be coloured after; if not, the nodes no order colours and the colours they cannot have blocked.
+
+Parameters:
+
+| field | type | |
+|---|---|---|
+| `trace` | `string` | **required**; The loaded trace. |
+| `function` | `string` |  |
+| `class` | `string` | GPR (default), FPR, VR or CR. |
+| `wants` | `{string: any}` | Registers the target has, by vreg (`{"35": "r31"}`), over or in place of the target asm's. |
+| `text` | `boolean` | Give the report's lines (`text`). |
+
+Result:
+
+| field | type | |
+|---|---|---|
+| `result` | `any` | **required** |
+| `text` | `[string]` |  |
+
+#### `trace.nodes`
+
+each node's provenance: its variable, degree, cost, coalescing, the PCode defining it (with source lines), our colour and the target's.
+
+Parameters:
+
+| field | type | |
+|---|---|---|
+| `trace` | `string` | **required** |
+| `function` | `string` |  |
+| `class` | `string` |  |
+| `wants` | `{string: any}` |  |
+| `nodes` | `[integer]` | The nodes to describe (default: the wrong ones). |
+| `text` | `boolean` |  |
+
+Result:
+
+| field | type | |
+|---|---|---|
+| `result` | `any` | **required** |
+| `text` | `[string]` |  |
+
 #### `trace.replay`
 
 a function's colouring replayed with edits of its graph (order, move, drop, degree, neighbours, link, unlink): the registers that change.

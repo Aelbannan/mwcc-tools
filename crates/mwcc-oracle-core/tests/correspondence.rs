@@ -49,6 +49,7 @@ fn allocation(registers: &[u32], nodes: &[(u32, i32, &[u32])]) -> Allocation {
                             flags: 0,
                             color: -1,
                             neighbors: neighbors.to_vec(),
+                            ..Default::default()
                         },
                     )
                 })
@@ -58,6 +59,7 @@ fn allocation(registers: &[u32], nodes: &[(u32, i32, &[u32])]) -> Allocation {
         frame: None,
         layout: None,
         schedule: vec![],
+        passes: vec![],
     };
     Allocation {
         before: snapshot.clone(),

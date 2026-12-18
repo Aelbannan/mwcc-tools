@@ -77,8 +77,10 @@ Checks:
 
 * **CONFLICT:** two interfering nodes, or a node and a physical neighbour, given one register. The pairing went wrong
   somewhere, or a `wants` entry is mistaken.
-* **WARNING:** a class coloured again after a spill. The last round's node numbers need not be the PCode's, so these
-  targets cannot be trusted.
+* **WARNING:** a class coloured again after a spill. The spill round renumbers some registers, so the PCode after
+  the allocation names a renumbered node with another node's colour. Its vote then pairs the wrong node (on
+  Xenoblade's `CItemBoxInfo::SetupDetail`, ten degree-0 nodes looked wrong that were not). The renumbered nodes are
+  listed and left out of the targets; `wants` puts one back. The other targets hold.
 * Nodes holding non-volatile registers with no target (no field paired) are listed. Search still renumbers them.
 
 On a matched function, every derived target equals our register.
@@ -91,6 +93,48 @@ highest first.
 * **EXACT** means the graph can give the target's colours and only the colouring order is wrong. Search the
   numbering (and the degrees, which decide the passes).
 * Otherwise no order of the claims gives the target. The graph itself must change: an edge, or a node.
+
+### `trace.why`
+
+Says whether the target is reachable by the colouring order alone, and if so what each wrong node needs. The
+nodes without a target are held at our colour. A greedy select then colours any node whose lowest free colour is its
+target, and claims the next non-volatile register for a node whose mask is full.
+
+* **CONFLICT:** two interfering nodes given one target.
+* **COALESCED:** a coalesced node whose target differs from its root's (or from the physical register it was
+  coalesced into). The coalescing must differ. A coalesced node with a target gives its root that target when the
+  root has none. Two coalesced nodes giving one root different targets also conflict. This uses the Wii/1.1
+  detour's coalescing (`mw.pool coal=`); GC traces have none, so coalesced nodes are not checked there.
+* **ORDER ONLY:** a select order gives every target, so the graph is right and only the numbering is wrong. For each
+  wrong node it lists the nodes it must be coloured before: pushed after them in the same simplify pass, so
+  numbered above them. `[pass N, spill candidate]` gives each node's simplify pass in our replay.
+* **ORDER, ACROSS PASSES:** an order exists, but a requirement crosses simplification passes: a taker pushed in a
+  later pass, or every holder of a needed colour pushed in an earlier one. Numbering cannot reorder passes, so a
+  degree must change. Those nodes are listed per requirement.
+* **GRAPH:** no select order gives the targets. Each stuck node lists the free colours below its target with the
+  uncoloured neighbours that could block them. **BLOCKED** marks a stuck node with a free colour that no
+  neighbour targets, which no order can block: an edge or a node must change.
+* **WARNING:** the verdict involves nodes without a target (held at our colour). A conflict or a stuck node
+  touches them, so give them targets with `wants` before trusting it.
+
+### `trace.nodes`
+
+What each node is (default: the wrong nodes, or `nodes`): its variable name (Wii `ra.node oname=`), degree, spill
+cost, the coalescing that merged it or into it, each defining instruction with its source line and text, the use
+count, our colour and the target.
+
+With a Wii/1.1 trace captured by the current detour (`ra.pass` records, see `wii_detour/README.md`), it also says
+which step created the register:
+
+* **locals:** numbered before the first statement: parameters, locals and inlined functions' locals and
+  temporaries. gc2 `allocate_local_vregs` numbers named locals first (in the locals list order), then `@` temporaries.
+* **statement at line L:** created while generating that statement (expression temporaries).
+* **pass NAME:** created by an optimizer pass (`removecommonsubexpressions`, `optimizeloops`, …).
+* **coloring:** created after the last mark (spill code).
+
+`why` and `nodes` together tell which kind of source change can work. When `why` wants a local numbered above a
+statement temporary, no reordering of declarations can do it. The local must instead be created later: a different
+copy, coalescing or inline shape.
 
 ### `trace.search`
 
@@ -245,8 +289,9 @@ six moves. Compare seeds, and recompile to confirm one: a graph solution is not 
 ## Limits
 
 * Spills are not modelled. An edit that leaves a node uncoloured is rejected, not scored.
-* After a class is coloured again following a spill, `target` warns and its targets cannot be trusted. `verify` and
-  the replay still use the last round.
+* After a class is coloured again following a spill, `target` leaves the renumbered nodes out of the targets.
+  `verify` and the replay still use the last round. Run `trace.why` before searching: when it says ORDER ONLY, a
+  search that reports no solution is probably scoring a renumbered node.
 * A renumbering is a hypothesis about the numbering, not about the source. `trace.realize` gives source variants
   that may realize it, and an experiment shows which do. Run `trace.remap` to see how a variant changed the graph.
 * The search is randomised. When it finds nothing, try another `seed`, more `iterations`, a narrower `nodes`,

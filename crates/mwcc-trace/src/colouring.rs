@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub mod correspondence;
 pub mod search;
 pub mod target;
+pub mod why;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Edit {
@@ -498,6 +499,7 @@ mod tests {
                     flags: 0,
                     color: -1,
                     neighbors,
+                    ..Node::default()
                 },
             );
         }

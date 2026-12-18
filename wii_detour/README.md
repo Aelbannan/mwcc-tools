@@ -13,7 +13,7 @@ without GDB or full compiler decompilation.
    `CreateFileA`, `WriteFile`, `SetFilePointer`, `FreeEnvironmentStringsA`).
    - When `MWCC_ORACLE_TRACE_FILE` is unset, hooks are a fast pass-through.
    - When set, emits `ra.before`, `ra.graph`, `mw.pool`, `ra.node`, `ra.order`,
-     `ra.select`, `ra.after`, `ra.end`, and passive `mw.mangle` records.
+     `ra.select`, `ra.after`, `ra.end`, passive `mw.mangle` and (Wii/1.1) `ra.pass` records.
 2. **`patch_pe.py`**: Auto-detects `Wii/1.1`, `Wii/1.0a`, or `GC/3.0a5.2` by
    SHA-256, appends an RWX `.hook` PE section to a **copy** of `mwcceppc.exe`
    (never modifying the original), and redirects 8 `call rel32` sites:
@@ -22,6 +22,7 @@ without GDB or full compiler decompilation.
    - 2 passive `CMangler_GetName` helper calls (`hook_mangle_34`, `hook_mangle_0`)
    - 1 call to `StackFrame_Coordinate` (`hook_stack_frame` → `fr.begin`/`fr.layout`/`fr.end`)
    - 1 call to `Sched_ScheduleBlock` (`hook_schedule_block` → `sc.block`/`sc.i`/`sc.after`, gated on `MWCC_ORACLE_SCHEDULE=1`)
+   - Wii/1.1 only: the backend pass call sites in the profile's `pass_sites` (`hook_pass_N` thunks → `ra.pass`)
 3. **`to_snapshot.py`**: Converts `.trace` files into `mwcc-coloring-snapshot-v1`
    JSON + `manifest.json` (drop-in compatible with `mwcc-wii-1.1/tools/coloring_model.py`
    and `xenoblade/tools/coop/regalloc_capture.py`).
@@ -80,6 +81,22 @@ the GC-model analyses read it correctly (Wii/1.1 only):
 - Lines from inlined header files are zeroed, keeping the function's own file.
 - Opcodes are renumbered by mnemonic into Wii/1.0RC1's table (`wop=` keeps the
   original). mwcc-wii-1.1's `pcode-opcodes.json` is shifted: its record *i* is opcode *i*+9.
+
+### Pass provenance (`ra.pass`, Wii/1.1)
+
+Before each listed backend step runs, a thunk logs `ra.pass name=NAME site=HEX v=C0,C1,C2,C3,C4`, where
+`v` holds the virtual register counters by class (GPR is class 4). It then jumps to the original callee with
+the registers, arguments and return address untouched. The steps are each statement of code generation
+(`name=stmt`, with `lfile=`/`line=`/`offset=` from the statement's source position; `capture.py` zeroes the line of a statement from another file, as for `ra.i`), `globallyoptimizepcode` and every call in
+it and in `optimizelevel4`, and the CodeGen driver's peephole, scheduling and dead-code calls. The last mark,
+`colorinstructions`, comes from the outer driver hook. The marks come before the function's `ra.before`, and the
+parser attaches them to it (`Snapshot.passes`). A register numbered from one mark's counter up to the next one's
+was created by the earlier step, and `trace.nodes` prints that as "created by …". The pass names come from the
+order of calls (matched against gc2 `GlobalOptimizer.c`) and from file anchors. A name with `?` or `fn_ADDR` is
+unconfirmed. On SetupDetail, codegen numbers GPRs up to 2564 and only `optimizeloops` adds more (6).
+
+Test a patched build without touching the shared one: patch to another path and pass `--detour-exe PATH` to
+`capture.py`.
 
 A `--unit` capture writes `PREFIX.trace/.o/.source/.manifest.json` (version `Wii_1_0RC1`,
 target asm from `build/*/asm`), so a `serve` session can `trace.load {"load": PREFIX}` and run

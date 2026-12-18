@@ -489,6 +489,13 @@ pub fn derive(
             .map(|((_, v), _)| v)
             .collect();
         out.renumbered.sort();
+        // A register a spill round renumbered holds another node's colour in the PCode: its vote pairs the wrong
+        // node, so it is no target (unless `wants` gives it).
+        for v in &out.renumbered {
+            if !wants.contains_key(v) {
+                out.targets.remove(v);
+            }
+        }
         for (i, node) in &round.nodes {
             if !out.targets.contains_key(i) || node.flags & 4 != 0 {
                 continue;

@@ -353,6 +353,11 @@ fn label(
         .or_else(|| {
             round
                 .and_then(|r| r.nodes.get(&v))
+                .and_then(|n| n.name.as_deref())
+        })
+        .or_else(|| {
+            round
+                .and_then(|r| r.nodes.get(&v))
                 .filter(|n| n.flags & 4 != 0)
                 .map(|_| "coalesced")
         });
@@ -767,8 +772,14 @@ fn target_method(call: &mut Call<'_>, params: FunctionParams) -> Result<Report> 
     ];
     if !derived.renumbered.is_empty() {
         lines.push(format!(
-            "   WARNING: {} registers hold other colours in the PCode than in the last colouring round (a spill round renumbered them): these targets cannot be trusted",
-            derived.renumbered.len()
+            "   WARNING: {} registers hold other colours in the PCode than in the last colouring round (a spill round renumbered them): left out of the targets (`wants` puts one back): {}",
+            derived.renumbered.len(),
+            derived
+                .renumbered
+                .iter()
+                .map(|v| cx.label(*v))
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
     for (i, j) in &derived.conflicts {
@@ -1253,6 +1264,324 @@ fn remap(call: &mut Call<'_>, params: RemapParams) -> Result<Report> {
     })
 }
 
+fn why_method(call: &mut Call<'_>, params: FunctionParams) -> Result<Report> {
+    let input = loaded(call, &params.trace)?;
+    let cx = context(&input, &params)?;
+    let problem = cx.problem()?;
+    let started = std::time::Instant::now();
+    let found = colouring::why::why(&problem)?;
+    call.timing.model += crate::ms(started.elapsed());
+    let r = |c: i32| reg(&cx.class, c);
+    // A node with the simplification pass that pushed it: a later pass is coloured first; within a pass, the
+    // higher number is.
+    let staged = |v: u32| {
+        let push = problem.base.replay.pushes.get(&v);
+        let pass = push.and_then(|p| p["pass"].as_u64());
+        let spill = push.is_some_and(|p| p["why"] == "spill candidate");
+        format!(
+            "{} [pass {}{}]",
+            cx.label(v),
+            pass.map_or("?".into(), |p| p.to_string()),
+            if spill { ", spill candidate" } else { "" }
+        )
+    };
+    let set = |nodes: &[u32]| {
+        if nodes.is_empty() {
+            "none".to_owned()
+        } else {
+            nodes
+                .iter()
+                .map(|v| staged(*v))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    };
+    let mut lines = vec![cx.head(&problem) + " =="];
+    for (a, b) in &found.conflicts {
+        lines.push(format!(
+            "   CONFLICT: {} and {} interfere but share a target",
+            cx.label(*a),
+            cx.label(*b)
+        ));
+    }
+    for (v, root) in &found.coalesced_conflicts {
+        lines.push(format!(
+            "   COALESCED: {} is coalesced into {}, but their targets differ: the coalescing must differ",
+            cx.label(*v),
+            if *root < 32 { r(*root as i32) } else { cx.label(*root) }
+        ));
+    }
+    if !found.assumed.is_empty() {
+        lines.push(format!(
+            "   {} nodes without a target are held at our colour",
+            found.assumed.len()
+        ));
+    }
+    if !found.depends_on_assumed.is_empty() {
+        lines.push(format!(
+            "   WARNING: the verdict involves nodes without a target, held at our colour (give them `wants`): {}",
+            set(&found.depends_on_assumed)
+        ));
+    }
+    if found.feasible {
+        lines.push(if found.across_passes {
+            format!(
+                "   ORDER, ACROSS PASSES: a select order gives every target (claims {}), but some requirements cross simplification passes: numbering alone cannot give those, a degree must change",
+                found.claims.iter().map(|c| r(*c as i32)).collect::<Vec<_>>().join(",")
+            )
+        } else {
+            format!(
+                "   ORDER ONLY: a select order gives every target (claims {}); the graph is right, the order is not: search the numbering",
+                found.claims.iter().map(|c| r(*c as i32)).collect::<Vec<_>>().join(",")
+            )
+        });
+        for q in &found.requirements {
+            lines.push(format!(
+                "      {}: ours {}, target {}",
+                staged(q.node),
+                r(q.ours),
+                r(q.target)
+            ));
+            if !q.takers.is_empty() {
+                lines.push(format!(
+                    "         colour it before (push it after; number it above, in one pass): {}",
+                    set(&q.takers)
+                ));
+            }
+            for (c, holders) in &q.after_one_of {
+                lines.push(format!(
+                    "         colour it after one holding {} (push it before; number it below): {}",
+                    r(*c),
+                    set(holders)
+                ));
+            }
+            if !q.across_passes.is_empty() {
+                lines.push(format!(
+                    "         across passes (numbering cannot): {}",
+                    set(&q.across_passes)
+                ));
+            }
+        }
+    } else {
+        lines.push(format!(
+            "   GRAPH: no select order gives the targets; {} nodes coloured (claims {}), {} cannot be: the graph must differ (an edge, a node or a coalescing)",
+            found.order.len(),
+            found.claims.iter().map(|c| r(*c as i32)).collect::<Vec<_>>().join(","),
+            found.stuck.len()
+        ));
+        let mut stuck: Vec<_> = found.stuck.iter().collect();
+        stuck.sort_by_key(|s| !found.blocked.contains(&s.node));
+        for s in stuck.iter().take(40) {
+            let mut why = vec![];
+            for (c, holders) in &s.unblocked {
+                if holders.is_empty() {
+                    why.push(format!("{} free: no neighbour targets it", r(*c)));
+                } else {
+                    why.push(format!(
+                        "{} free until one of {} is coloured",
+                        r(*c),
+                        set(holders)
+                    ));
+                }
+            }
+            if s.waits_for_claim && why.is_empty() {
+                why.push("waits for its register to be claimed".into());
+            }
+            lines.push(format!(
+                "      {}{}: target {}{}: {}",
+                if found.blocked.contains(&s.node) {
+                    "BLOCKED "
+                } else {
+                    ""
+                },
+                cx.label(s.node),
+                r(s.target),
+                s.would_take
+                    .map_or(String::new(), |c| format!(", would take {}", r(c))),
+                why.join("; ")
+            ));
+        }
+        if found.stuck.len() > 40 {
+            lines.push(format!("      ... {} more", found.stuck.len() - 40));
+        }
+    }
+    let mut value = serde_json::to_value(&found)?;
+    value["function"] = json!(cx.allocation.before.function);
+    value["class"] = json!(cx.class);
+    value["wrong"] = json!(problem.base.wrong);
+    Ok(Report {
+        result: value,
+        text: params.text.then_some(lines),
+    })
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NodesParams {
+    pub trace: String,
+    pub function: Option<String>,
+    pub class: Option<String>,
+    #[serde(default)]
+    #[schemars(with = "BTreeMap<String, Value>")]
+    pub wants: BTreeMap<String, Value>,
+    /// The nodes to describe (default: the wrong ones).
+    pub nodes: Option<Vec<u32>>,
+    #[serde(default)]
+    pub text: bool,
+}
+
+/// Each node's provenance: its variable, degree and cost, the node it was coalesced into and the ones coalesced
+/// into it, the PCode that defines and uses it (with source lines), our colour and the target's.
+fn nodes_method(call: &mut Call<'_>, params: NodesParams) -> Result<Report> {
+    let input = loaded(call, &params.trace)?;
+    let cx = context(
+        &input,
+        &FunctionParams {
+            trace: params.trace.clone(),
+            function: params.function.clone(),
+            class: params.class.clone(),
+            wants: params.wants.clone(),
+            text: false,
+        },
+    )?;
+    let problem = cx.problem()?;
+    let wanted: Vec<u32> = params
+        .nodes
+        .clone()
+        .unwrap_or_else(|| problem.base.wrong.clone());
+    let opcodes = mwcc_oracle_core::version::opcode_names(input.version);
+    let source: Vec<&str> = input
+        .text
+        .as_deref()
+        .map(|t| t.lines().collect())
+        .unwrap_or_default();
+    let class = class_name_number(&cx.class);
+    let mut rows = vec![];
+    let mut lines = vec![format!(
+        "== {}: {} nodes ==",
+        cx.allocation.before.function, cx.class
+    )];
+    for v in &wanted {
+        let node = cx.round.nodes.get(v);
+        let into = cx.round.coalesced.get(v).copied();
+        let merged: Vec<u32> = cx
+            .round
+            .coalesced
+            .iter()
+            .filter(|(_, p)| **p == *v)
+            .map(|(c, _)| *c)
+            .collect();
+        let mut defs = vec![];
+        let mut uses = 0usize;
+        for block in &cx.allocation.before.blocks {
+            for i in &block.instructions {
+                let mut defines = false;
+                for o in &i.operands {
+                    if o.is_register() && o.raw[1] == class && o.register() == *v {
+                        if o.defines() {
+                            defines = true;
+                        }
+                        if o.uses() {
+                            uses += 1;
+                        }
+                    }
+                }
+                if defines {
+                    defs.push(json!({"instruction": i.text(opcodes), "line": i.line}));
+                }
+            }
+        }
+        let created = mwcc_trace::trace::provenance(&cx.allocation.before.passes, class, *v);
+        let row = json!({
+            "node": v,
+            "name": node.and_then(|n| n.name.clone()),
+            "created": created,
+            "degree": node.map(|n| n.degree),
+            "cost": node.and_then(|n| n.cost),
+            "coalesced_into": into,
+            "coalesced_from": merged,
+            "defs": defs,
+            "uses": uses,
+            "ours": problem.base.replay.colour.get(v),
+            "target": problem.targets.get(v),
+        });
+        lines.push(format!(
+            "   {}: degree {}, cost {}, ours {}, target {}{}{}, {} uses",
+            cx.label(*v),
+            node.map_or(-1, |n| n.degree),
+            node.and_then(|n| n.cost)
+                .map_or("?".into(), |c| c.to_string()),
+            problem
+                .base
+                .replay
+                .colour
+                .get(v)
+                .map_or("-".into(), |c| reg(&cx.class, *c)),
+            problem
+                .targets
+                .get(v)
+                .map_or("-".into(), |c| reg(&cx.class, *c)),
+            into.map_or(String::new(), |p| format!(
+                ", coalesced into {}",
+                cx.label(p)
+            )),
+            if merged.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    ", holds {}",
+                    merged
+                        .iter()
+                        .map(|m| cx.label(*m))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            },
+            uses
+        ));
+        if let Some(created) = &created {
+            let text = match created {
+                mwcc_trace::trace::Provenance::Statement { line: Some(l) } => format!(
+                    "{}: {}",
+                    created.text(),
+                    (*l as usize)
+                        .checked_sub(1)
+                        .and_then(|i| source.get(i))
+                        .map_or("", |s| s.trim())
+                        .chars()
+                        .take(90)
+                        .collect::<String>()
+                ),
+                _ => created.text(),
+            };
+            lines.push(format!("      created by {text}"));
+        }
+        for d in defs.iter().take(6) {
+            let line = d["line"].as_i64().filter(|l| *l > 0);
+            lines.push(format!(
+                "      def {}{}",
+                d["instruction"].as_str().unwrap_or("?"),
+                line.map_or(String::new(), |l| {
+                    let text = source.get(l as usize - 1).map_or("", |s| s.trim());
+                    format!(
+                        "   (line {l}: {})",
+                        text.chars().take(90).collect::<String>()
+                    )
+                })
+            ));
+        }
+        rows.push(row);
+    }
+    Ok(Report {
+        result: json!({"function": cx.allocation.before.function, "class": cx.class, "nodes": rows}),
+        text: params.text.then_some(lines),
+    })
+}
+
+fn class_name_number(class: &str) -> u8 {
+    (0u8..8).find(|c| class_name(*c) == class).unwrap_or(4)
+}
+
 pub(crate) fn methods() -> Vec<Method> {
     vec![
         crate::method!(
@@ -1282,6 +1611,20 @@ pub(crate) fn methods() -> Vec<Method> {
             FunctionParams,
             Report,
             force
+        ),
+        crate::method!(
+            "trace.why",
+            "whether any select order of the graph gives the target's colours: if so, what each wrong node must be coloured after; if not, the nodes no order colours and the colours they cannot have blocked",
+            FunctionParams,
+            Report,
+            why_method
+        ),
+        crate::method!(
+            "trace.nodes",
+            "each node's provenance: its variable, degree, cost, coalescing, the PCode defining it (with source lines), our colour and the target's",
+            NodesParams,
+            Report,
+            nodes_method
         ),
         crate::method!(
             "trace.replay",
