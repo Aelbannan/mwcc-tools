@@ -355,7 +355,7 @@ def run_docker_compile(
     return res, time.monotonic() - t0
 
 
-def force_why(args: argparse.Namespace, mw_ver: str, capture) -> int:
+def force_why(args: argparse.Namespace, capture) -> int:
     """trace.why's select order for the function forced into a second capture, and trace.check's verdict on it."""
     python_dir = HERE.parent / "python"
     if str(python_dir) not in sys.path:
@@ -522,7 +522,7 @@ def main() -> int:
         return rc
 
     if args.force_why:
-        return force_why(args, mw_ver, capture)
+        return force_why(args, capture)
 
     if args.out_snapshots:
         if str(HERE) not in sys.path:

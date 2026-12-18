@@ -1463,7 +1463,8 @@ pub(crate) fn same_instruction(ours: u32, target: u32, relocation: Option<u8>) -
         Some(2) => 0x03ff_fffc,                     // R_PPC_ADDR24
         Some(4..=6) | Some(3) => 0x0000_ffff,       // R_PPC_ADDR16*, R_PPC_ADDR16_LO/HI/HA
         Some(109) => 0x001f_ffff,                   // R_PPC_EMB_SDA21
-        Some(_) => 0xffff_ffff,
+        // Another kind: compare the whole word (a false DIFFERS, never a false EXACT).
+        Some(_) => 0,
     };
     ours & !field == target & !field
 }
@@ -1538,7 +1539,7 @@ fn check_method(call: &mut Call<'_>, params: FunctionParams) -> Result<Report> {
         if let Some(e) = &cx.allocation.before.force_error {
             lines.push(format!("   the detour forced nothing: {e}"));
         }
-        if forced.is_empty() {
+        if forced.is_empty() && cx.allocation.before.force_error.is_none() {
             lines.push("   no round was forced: MWCC_ORACLE_FORCE_ORDER unset, or no entry matched the link name, class and round".into());
         }
         for f in &forced {
@@ -1594,6 +1595,7 @@ fn check_method(call: &mut Call<'_>, params: FunctionParams) -> Result<Report> {
             "verdict": verdict,
             "exact": exact,
             "forced": forced,
+            "force_error": cx.allocation.before.force_error,
             "instructions": target.len(),
             "different": different.iter().map(|i| i * 4).collect::<Vec<_>>(),
             "wrong": wrong,
@@ -1872,5 +1874,7 @@ mod check_tests {
         assert!(!same_instruction(0x7e14_8378, 0x7e1d_8378, None));
         assert!(!same_instruction(0x807f_0010, 0x807f_0014, None));
         assert!(!same_instruction(0x3860_0001, 0x3860_0002, None));
+        // An unknown relocation kind masks nothing.
+        assert!(!same_instruction(0x3860_0001, 0x3860_0002, Some(250)));
     }
 }
