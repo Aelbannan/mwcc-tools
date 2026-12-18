@@ -75,6 +75,8 @@ pub fn snapshot(g: &Graph) -> Snapshot {
         layout: None,
         schedule: vec![],
         passes: vec![],
+        seq: None,
+        force_error: None,
     }
 }
 #[derive(Default)]

@@ -60,6 +60,8 @@ fn allocation(registers: &[u32], nodes: &[(u32, i32, &[u32])]) -> Allocation {
         layout: None,
         schedule: vec![],
         passes: vec![],
+        seq: None,
+        force_error: None,
     };
     Allocation {
         before: snapshot.clone(),

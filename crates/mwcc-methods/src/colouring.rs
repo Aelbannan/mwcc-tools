@@ -643,6 +643,35 @@ impl Graph<'_> {
             problem.base.wrong.len()
         )
     }
+    /// A `MWCC_ORACLE_FORCE_ORDER` entry that makes the detour colour this round in ORDER: the link name, the class
+    /// number, the round's index among the function's rounds of its class, and the nodes.
+    fn force_spec(&self, order: &[u32]) -> String {
+        let index = self
+            .allocation
+            .before
+            .rounds
+            .iter()
+            .filter(|r| r.class == self.round.class)
+            .position(|r| std::ptr::eq(r, self.round))
+            .unwrap_or(0);
+        // `#SEQ` when the trace numbers its colorings: the link name may not be cached when the function is coloured.
+        let name = self
+            .allocation
+            .before
+            .seq
+            .map_or_else(|| self.allocation.before.link.clone(), |s| format!("#{s}"));
+        format!(
+            "{} {} {} {}",
+            name,
+            self.round.class,
+            index,
+            order
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    }
     /// Whether register COLOUR is non-volatile (a claim).
     fn claims(&self, colour: i32) -> bool {
         colour >= if self.class == "VR" { 20 } else { 14 }
@@ -1409,9 +1438,167 @@ fn why_method(call: &mut Call<'_>, params: FunctionParams) -> Result<Report> {
     value["function"] = json!(cx.allocation.before.function);
     value["class"] = json!(cx.class);
     value["wrong"] = json!(problem.base.wrong);
+    if found.feasible {
+        let spec = cx.force_spec(&found.order);
+        lines.push(
+            "   to test this order in the compiler: capture.py --force-order '<force>' (or --force-why), then trace.check"
+                .to_owned(),
+        );
+        value["force"] = json!(spec);
+    }
     Ok(Report {
         result: value,
         text: params.text.then_some(lines),
+    })
+}
+
+/// Whether an object's instruction word is the target's. A word without a relocation must be equal; a relocated
+/// one is compared outside the field its relocation fills (0 in the object): a branch's displacement (REL24,
+/// REL14), a 16-bit address half (ADDR16_LO/HI/HA), or a small-data reference's base register and offset (SDA21).
+pub(crate) fn same_instruction(ours: u32, target: u32, relocation: Option<u8>) -> bool {
+    let field = match relocation {
+        None => 0,
+        Some(10) => 0x03ff_fffc,                    // R_PPC_REL24
+        Some(11..=13) | Some(7..=9) => 0x0000_fffc, // R_PPC_REL14*, R_PPC_ADDR14*
+        Some(2) => 0x03ff_fffc,                     // R_PPC_ADDR24
+        Some(4..=6) | Some(3) => 0x0000_ffff,       // R_PPC_ADDR16*, R_PPC_ADDR16_LO/HI/HA
+        Some(109) => 0x001f_ffff,                   // R_PPC_EMB_SDA21
+        Some(_) => 0xffff_ffff,
+    };
+    ours & !field == target & !field
+}
+
+/// A forced capture (`capture.py --force-order`) against the target: whether the function's instructions are the
+/// target's, which rounds the detour forced, and the registers the forced colouring still gets wrong.
+fn check_method(call: &mut Call<'_>, params: FunctionParams) -> Result<Report> {
+    let input = loaded(call, &params.trace)?;
+    let cx = context(&input, &params)?;
+    let link = &cx.allocation.before.link;
+    let asm = input
+        .target_asm
+        .as_ref()
+        .context("trace.check needs the target asm (trace.load's `target_asm`, or a unit's)")?;
+    let target = ppc::target_words(asm, link)
+        .with_context(|| format!("the target asm has no function {link}"))?;
+    let ours = input
+        .object
+        .as_ref()
+        .context("trace.check needs the traced object (a saved trace's PREFIX.o, or a unit's)")?;
+    let (ours, relocated) = ppc::function_words_relocated(ours, link)?
+        .with_context(|| format!("the traced object has no function {link}"))?;
+    let len = ours.len().max(target.len());
+    let different: Vec<usize> = (0..len)
+        .filter(|i| match (ours.get(*i), target.get(*i)) {
+            (Some(a), Some(b)) => !same_instruction(*a, *b, relocated.get(i).copied()),
+            _ => true,
+        })
+        .collect();
+    let forced: Vec<Value> = cx
+        .allocation
+        .before
+        .rounds
+        .iter()
+        .filter_map(|r| {
+            r.forced
+                .as_ref()
+                .map(|f| json!({"class": class_name(r.class), "forced": f}))
+        })
+        .collect();
+    let applied = cx.allocation.before.rounds.iter().any(|r| {
+        r.forced
+            .as_ref()
+            .is_some_and(|f| f.error.is_none() && f.present > 0)
+    });
+    // The colours select gave (ra.select), not a replay: a forced round's order is not the simplification's.
+    let wrong: Vec<u32> = cx
+        .derived
+        .targets
+        .iter()
+        .filter(|(v, t)| cx.round.colors.get(v).map(|c| c.0) != Some(**t))
+        .map(|(v, _)| *v)
+        .collect();
+    let exact = different.is_empty() && ours.len() == target.len();
+    let verdict = if exact {
+        "EXACT"
+    } else if !applied {
+        "NOT FORCED"
+    } else {
+        "DIFFERS"
+    };
+    let text = params.text.then(|| {
+        let mut lines = vec![format!(
+            "== {}: {} ({} of {} instructions differ; {} {} registers wrong) ==",
+            cx.allocation.before.function,
+            verdict,
+            different.len(),
+            target.len(),
+            wrong.len(),
+            cx.class
+        )];
+        if let Some(e) = &cx.allocation.before.force_error {
+            lines.push(format!("   the detour forced nothing: {e}"));
+        }
+        if forced.is_empty() {
+            lines.push("   no round was forced: MWCC_ORACLE_FORCE_ORDER unset, or no entry matched the link name, class and round".into());
+        }
+        for f in &forced {
+            let o = &f["forced"];
+            lines.push(format!(
+                "   forced {} round {}: {} of {} listed nodes on the stack ({}), {} slots moved{}",
+                f["class"].as_str().unwrap_or("?"),
+                o["round"],
+                o["present"],
+                o["listed"],
+                o["stack"],
+                o["moved"],
+                o["error"]
+                    .as_str()
+                    .map_or(String::new(), |e| format!(", NOT APPLIED: {e}"))
+            ));
+        }
+        lines.push(match verdict {
+            "EXACT" if !applied => "   the object already gives the target's instructions (nothing forced)".into(),
+            "EXACT" => "   the forced order gives the target's instructions: only the numbering differs; find the source that numbers the nodes so".into(),
+            "DIFFERS" => "   the forced order does not give the target: something besides the colouring order differs".into(),
+            _ => "   the object was not forced, so this compares the plain compile".into(),
+        });
+        for i in different.iter().take(16) {
+            let hex = |w: Option<&u32>| w.map_or("--------".into(), |w| format!("{w:08x}"));
+            lines.push(format!(
+                "      +0x{:04x}: ours {} target {}",
+                i * 4,
+                hex(ours.get(*i)),
+                hex(target.get(*i))
+            ));
+        }
+        if different.len() > 16 {
+            lines.push(format!("      ... {} more", different.len() - 16));
+        }
+        if !wrong.is_empty() {
+            lines.push(format!(
+                "   wrong: {}",
+                wrong
+                    .iter()
+                    .take(24)
+                    .map(|v| cx.label(*v))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        lines
+    });
+    Ok(Report {
+        result: json!({
+            "function": cx.allocation.before.function,
+            "class": cx.class,
+            "verdict": verdict,
+            "exact": exact,
+            "forced": forced,
+            "instructions": target.len(),
+            "different": different.iter().map(|i| i * 4).collect::<Vec<_>>(),
+            "wrong": wrong,
+        }),
+        text,
     })
 }
 
@@ -1620,6 +1807,13 @@ pub(crate) fn methods() -> Vec<Method> {
             why_method
         ),
         crate::method!(
+            "trace.check",
+            "a forced capture (capture.py --force-order, from trace.why's `force`) against the target: whether the forced select order gives the target's instructions",
+            FunctionParams,
+            Report,
+            check_method
+        ),
+        crate::method!(
             "trace.nodes",
             "each node's provenance: its variable, degree, cost, coalescing, the PCode defining it (with source lines), our colour and the target's",
             NodesParams,
@@ -1655,4 +1849,28 @@ pub(crate) fn methods() -> Vec<Method> {
             remap
         ),
     ]
+}
+
+#[cfg(test)]
+mod check_tests {
+    use super::same_instruction;
+    #[test]
+    fn check_compares_registers_and_frame_offsets_not_relocations() {
+        // lwz r3, 0(r0) under an SDA21 relocation; lwz r3, -0x57f0(r13) in the target.
+        assert!(same_instruction(0x8060_0000, 0x806d_a810, Some(109)));
+        // The same words without a relocation: li-like r0 base is a real difference.
+        assert!(!same_instruction(0x8060_0000, 0x806d_a810, None));
+        assert!(!same_instruction(0x3860_0000, 0x386d_a810, None));
+        // bl under REL24: the displacement is the relocation's.
+        assert!(same_instruction(0x4800_0001, 0x4801_2345, Some(10)));
+        // An internal branch is resolved in the object: its displacement must match.
+        assert!(!same_instruction(0x4182_0010, 0x4182_0040, None));
+        // lis/addi halves under ADDR16_HA/LO; a register difference still counts.
+        assert!(same_instruction(0x3c60_0000, 0x3c60_8053, Some(6)));
+        assert!(!same_instruction(0x3c60_0000, 0x3c80_8053, Some(6)));
+        // mr r20,r16 vs mr r29,r16; a struct offset; a constant.
+        assert!(!same_instruction(0x7e14_8378, 0x7e1d_8378, None));
+        assert!(!same_instruction(0x807f_0010, 0x807f_0014, None));
+        assert!(!same_instruction(0x3860_0001, 0x3860_0002, None));
+    }
 }

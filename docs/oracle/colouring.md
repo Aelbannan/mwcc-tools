@@ -117,6 +117,35 @@ target, and claims the next non-volatile register for a node whose mask is full.
 * **WARNING:** the verdict involves nodes without a target (held at our colour). A conflict or a stuck node
   touches them, so give them targets with `wants` before trusting it.
 
+On a feasible verdict the result also carries `force`: the order found, as a `MWCC_ORACLE_FORCE_ORDER` entry
+(`#SEQ CLASS ROUND v,v,...`, or `LINK ...` for traces without `seq=`) for the Wii/1.1 detour. See `trace.check`.
+
+### `trace.check`
+
+Answers whether the order `why` found really gives the target in the compiler. It is a yes/no test to run before
+hunting for a source shape. `capture.py --force-order '<force>'` (or `--force-why`, which runs the whole loop)
+compiles the unit with the detour reordering that round's simplify stack. Select then colours in the given order;
+nothing else in the compiler changes. `trace.check` on that capture compares the function's instructions with the
+target's. A word must be equal unless the object relocates it, and then only the relocated field is ignored:
+a bl displacement, an address half, or a small-data base register and offset. Internal branches, constants and
+struct offsets are compared:
+
+* **EXACT:** the forced order gives the target. Only the numbering differs, so look for the source that numbers
+  the nodes that way. `trace.nodes` tells which step created each one.
+* **DIFFERS:** the forced order does not give the target, so something besides the colouring order differs: the
+  graph, another class, the scheduler or the frame. It lists the first differing instructions and the registers
+  still wrong. Those come from `ra.select`, because a forced round's order is not the simplification's, so the
+  replay methods do not describe it.
+* **NOT FORCED:** no round was forced (no `ra.force` record): the spec's link name, class or round did not match.
+
+`ra.force cls= round= stack= listed= present= moved=` records what the detour did. The listed nodes that are on
+the stack take the slots they occupy, in the listed order, and the other nodes keep theirs. Forcing the traced
+order itself gives `moved=0` and the same object byte for byte (SetupDetail).
+
+On CItemBoxInfo::SetupDetail (Wii/1.1, 57 instructions off), `why` said ORDER ONLY and wanted locals numbered
+above statement temporaries, which no declaration order can give. Forcing its order gave EXACT (0 of 6560
+instructions differ), so the source must change which step creates those registers, not anything in the graph.
+
 ### `trace.nodes`
 
 What each node is (default: the wrong nodes, or `nodes`): its variable name (Wii `ra.node oname=`), degree, spill

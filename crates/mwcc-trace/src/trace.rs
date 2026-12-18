@@ -133,6 +133,27 @@ pub struct Round {
     /// Each coalesced node and the node it was coalesced into (`mw.pool`'s `coal=`, Wii/1.1 detour traces).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub coalesced: BTreeMap<u32, u32>,
+    /// The detour reordered this round's simplify stack (`MWCC_ORACLE_FORCE_ORDER`, Wii/1.1 detour traces):
+    /// `ra.order` is the forced order, not the simplification's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forced: Option<ForcedOrder>,
+}
+
+/// A forced select order the detour applied (`ra.force`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ForcedOrder {
+    /// The round's index among the function's rounds of its class.
+    pub round: u32,
+    /// Nodes on the simplify stack.
+    pub stack: u32,
+    /// Nodes the forced entry lists, and those of them on the stack.
+    pub listed: u32,
+    pub present: u32,
+    /// Stack slots whose node changed.
+    pub moved: u32,
+    /// Why the detour did not apply it (`stack`: it could not walk the stack).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -220,6 +241,12 @@ pub struct Snapshot {
     /// Backend steps before coloring with the register counters at each (Wii detour `ra.pass`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub passes: Vec<PassMark>,
+    /// The coloring's index in the compile (Wii detour `ra.before seq=`): a force entry's `#SEQ`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u32>,
+    /// Why the detour forced nothing for any function (`ra.force error=`, e.g. `spec_too_long`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force_error: Option<String>,
 }
 
 impl Snapshot {
@@ -237,6 +264,8 @@ impl Snapshot {
             layout: None,
             schedule: vec![],
             passes: vec![],
+            seq: None,
+            force_error: None,
         }
     }
 }
@@ -425,6 +454,11 @@ pub fn parse(text: &str) -> Result<Trace> {
                         snapshot.schedule = std::mem::take(&mut schedule_pending);
                         snapshot.passes = std::mem::take(&mut passes_pending);
                     }
+                    snapshot.seq = record
+                        .fields
+                        .get("seq")
+                        .map(|_| record.number("seq"))
+                        .transpose()?;
                     block_pointers.clear();
                     current = Some((is_before, snapshot));
                 }
@@ -521,6 +555,34 @@ pub fn parse(text: &str) -> Result<Trace> {
                         .entry(pointer)
                         .and_modify(|i| *i = (*i).min(index))
                         .or_insert(index);
+                }
+                "ra.force" if !record.fields.contains_key("cls") => {
+                    // An error for the whole spec, right after ra.before.
+                    let snapshot = before
+                        .as_mut()
+                        .context("force error outside an allocation")?;
+                    snapshot.force_error = Some(record.get("error")?.to_owned());
+                }
+                "ra.force" => {
+                    let r = rounds.last_mut().context("force before graph")?;
+                    ensure!(
+                        r.class == record.number::<u8>("cls")?,
+                        "register class mismatch"
+                    );
+                    let field = |k: &str| -> Result<u32> {
+                        Ok(match record.fields.get(k) {
+                            Some(_) => record.number(k)?,
+                            None => 0,
+                        })
+                    };
+                    r.forced = Some(ForcedOrder {
+                        round: record.number("round")?,
+                        stack: field("stack")?,
+                        listed: field("listed")?,
+                        present: field("present")?,
+                        moved: field("moved")?,
+                        error: record.fields.get("error").cloned(),
+                    });
                 }
                 "ra.order" | "ra.select" => {
                     let r = rounds.last_mut().context("order/select before graph")?;
@@ -830,6 +892,36 @@ mod tests {
         assert_eq!(round.coalesced.get(&40), Some(&35));
         assert_eq!(round.coalesced.get(&36), Some(&3));
         assert_eq!(round.coalesced.len(), 2);
+    }
+
+    #[test]
+    fn a_forced_order_is_recorded_on_its_round() {
+        let text = concat!(
+            "ra.before function=f link=f obj=1 seq=7\n",
+            "ra.end\n",
+            "ra.force error=spec_too_long\n",
+            "ra.graph cls=4 k=8 start=32 count=41\n",
+            "ra.force cls=4 round=1 stack=9 listed=9 present=8 moved=3\n",
+            "ra.graph cls=3 k=8 start=32 count=33\n",
+            "ra.force cls=3 round=0 error=stack\n",
+            "ra.after function=f link=f\nra.end\n",
+        );
+        let trace = parse(text).unwrap();
+        let rounds = &trace.allocations[0].before.rounds;
+        let forced = rounds[0].forced.as_ref().unwrap();
+        assert_eq!(
+            (forced.round, forced.stack, forced.present, forced.moved),
+            (1, 9, 8, 3)
+        );
+        assert_eq!(
+            rounds[1].forced.as_ref().unwrap().error.as_deref(),
+            Some("stack")
+        );
+        assert_eq!(trace.allocations[0].before.seq, Some(7));
+        assert_eq!(
+            trace.allocations[0].before.force_error.as_deref(),
+            Some("spec_too_long")
+        );
     }
 
     #[test]

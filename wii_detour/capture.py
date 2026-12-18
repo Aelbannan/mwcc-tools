@@ -314,6 +314,7 @@ def run_docker_compile(
     trace_file_name: str | None = None,
     trace_schedule: bool = False,
     timeout: int = 120,
+    force_order: str | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], float]:
     cname = f"mwcc-detour-{uuid.uuid4().hex[:12]}"
     cmd = [
@@ -336,6 +337,8 @@ def run_docker_compile(
         cmd += ["-e", f"MWCC_ORACLE_TRACE_FILE=/out/{trace_file_name}"]
     if trace_schedule:
         cmd += ["-e", "MWCC_ORACLE_SCHEDULE=1"]
+    if force_order:
+        cmd += ["-e", f"MWCC_ORACLE_FORCE_ORDER={force_order}"]
     cmd += [
         DOCKER_IMAGE,
         "qemu-i386", "/usr/local/bin/wibo", "/comp/mwcceppc.exe",
@@ -350,6 +353,36 @@ def run_docker_compile(
         subprocess.run(["docker", "kill", cname], capture_output=True, text=True)
         raise
     return res, time.monotonic() - t0
+
+
+def force_why(args: argparse.Namespace, mw_ver: str, capture) -> int:
+    """trace.why's select order for the function forced into a second capture, and trace.check's verdict on it."""
+    python_dir = HERE.parent / "python"
+    if str(python_dir) not in sys.path:
+        sys.path.insert(0, str(python_dir))
+    from mwcc_tools import Engine, Trace
+
+    prefix = args.out_trace.with_suffix("")
+    forced = prefix.parent / (prefix.name + ".forced.trace")
+    with Engine(binary=str(MWCC_TOOLS_BIN)) as engine:
+        base = Trace(engine, load=str(prefix), version="Wii_1_0RC1", function=args.function)
+        why = base.why(args.function, class_=args.reg_class, text=True)
+        print("\n".join(why.get("text", [])))
+        found = why["result"]
+        if not found.get("wrong"):
+            print("nothing wrong: no order to force")
+            return 0
+        if not found.get("feasible"):
+            print("no select order gives the target (GRAPH): nothing to force")
+            return 3
+        # No parity on the forced pass: a reordered object differs from the stock compile by design.
+        rc = capture(forced, found["force"], verify_parity=False)
+        if rc:
+            return rc
+        checked = Trace(engine, load=str(forced.with_suffix("")), version="Wii_1_0RC1", function=args.function)
+        result = checked.check(args.function, class_=args.reg_class, text=True)
+        print("\n".join(result.get("text", [])))
+        return 0 if result["result"].get("exact") else 1
 
 
 def main() -> int:
@@ -372,7 +405,22 @@ def main() -> int:
     ap.add_argument("--verify-parity", action="store_true",
                     help="Also compile with stock mwcceppc.exe and assert bit-identical .o")
     ap.add_argument("--timeout", type=int, default=120, help="Per-compile Docker timeout in seconds (default: 120)")
+    ap.add_argument("--force-order",
+                    help="Wii/1.1: colour in a forced select order (trace.why's `force`: 'LINK CLASS ROUND v,v,...', "
+                         "entries separated by ';'); the trace records it as ra.force")
+    ap.add_argument("--force-why", action="store_true",
+                    help="Wii/1.1, with --unit and --function: capture, take trace.why's order for the function, "
+                         "capture again with it forced (OUT.forced.trace) and print trace.check's verdict")
+    ap.add_argument("--class", dest="reg_class", default="GPR", help="Register class for --force-why (default GPR)")
     args = ap.parse_args()
+    if args.force_why and not (args.unit and args.function):
+        ap.error("--force-why needs --unit and --function")
+    if args.force_why and args.force_order:
+        ap.error("--force-why computes the order itself; drop --force-order")
+    if args.force_why and args.out_trace.suffix != ".trace":
+        ap.error("--force-why needs an --out-trace ending in .trace (it loads OUT and OUT.forced as saved traces)")
+    if args.force_why and (args.analyze or args.out_snapshots):
+        ap.error("--force-why prints trace.why and trace.check; run --analyze/--out-snapshots separately")
 
     if args.unit:
         mw_ver, src_rel, cflags = parse_xenoblade_ninja_unit(args.project, args.unit)
@@ -398,67 +446,83 @@ def main() -> int:
     if not detour_exe.exists():
         raise RuntimeError(f"Detoured compiler not found at {detour_exe}; run patch_pe.py first")
 
-    with tempfile.TemporaryDirectory(prefix="mwcc_detour_") as td:
-        td_path = Path(td)
-        res, dt = run_docker_compile(
-            detour_exe, workspace, td_path, src_in_container, "detour.o", cflags, "raw.trace",
-            trace_schedule=args.schedule, timeout=args.timeout,
-        )
-        if res.returncode != 0:
-            sys.stderr.write(f"Detoured compile failed ({mw_ver}, rc={res.returncode}):\n{res.stderr}\n{res.stdout}\n")
-            return res.returncode
+    if (args.force_why or args.force_order) and mw_ver != "Wii/1.1":
+        ap.error("forced orders need the Wii/1.1 detour")
 
-        raw_trace = (td_path / "raw.trace").read_text(errors="replace") if (td_path / "raw.trace").exists() else ""
-        clean_trace = backfill_mangled_names(raw_trace)
-        if mw_ver == "Wii/1.1":  # register pools, node flags and opcode table are Wii/1.1's
-            clean_trace = resolve_wii_pcode(normalize_select_masks(clean_trace))
-        args.out_trace.parent.mkdir(parents=True, exist_ok=True)
-        args.out_trace.write_text(clean_trace)
-
-        det_bytes = (td_path / "detour.o").read_bytes()
-        if args.out_obj:
-            args.out_obj.parent.mkdir(parents=True, exist_ok=True)
-            args.out_obj.write_bytes(det_bytes)
-        if args.unit and args.out_trace.suffix == ".trace":
-            # A saved trace trace.load can open: PREFIX.trace/.o/.source/.manifest.json.
-            prefix = args.out_trace.with_suffix("")
-            prefix.with_suffix(".o").write_bytes(det_bytes)
-            src_text = (args.project / src_rel).read_text(errors="replace")
-            prefix.with_suffix(".source").write_text(src_text)
-            unit_clean = args.unit.removesuffix(".o")
-            asm = sorted(args.project.glob(f"build/*/asm/{unit_clean}.s"))
-            compilation = {
-                "version": "Wii_1_0RC1" if mw_ver == "Wii/1.1" else mw_ver.replace("/", "_").replace(".", "_"),
-                "compiler": mw_ver,
-                "source": str((args.project / src_rel).resolve()),
-                "object_sha256": hashlib.sha256(det_bytes).hexdigest(),
-                "source_sha256": hashlib.sha256(src_text.encode()).hexdigest(),
-            }
-            if asm:
-                compilation["target_asm"] = str(asm[0].resolve())
-            prefix.with_suffix(".manifest.json").write_text(json.dumps(
-                {"format_version": 1, "compilation": compilation,
-                 "trace_sha256": hashlib.sha256(clean_trace.encode()).hexdigest()}, indent=1))
-
-        parity_msg = ""
-        if args.verify_parity:
-            r_stock, dt_stock = run_docker_compile(
-                stock_exe, workspace, td_path, src_in_container, "stock.o", cflags, None,
-                timeout=args.timeout,
+    def capture(out_trace: Path, force_order: str | None, verify_parity: bool = args.verify_parity) -> int:
+        with tempfile.TemporaryDirectory(prefix="mwcc_detour_") as td:
+            td_path = Path(td)
+            res, dt = run_docker_compile(
+                detour_exe, workspace, td_path, src_in_container, "detour.o", cflags, "raw.trace",
+                trace_schedule=args.schedule, timeout=args.timeout, force_order=force_order,
             )
-            if r_stock.returncode != 0:
-                sys.stderr.write(f"Stock compile failed (rc={r_stock.returncode}):\n{r_stock.stderr}\n")
-                return r_stock.returncode
-            h_det = hashlib.sha256(det_bytes).hexdigest()
-            h_stk = hashlib.sha256((td_path / "stock.o").read_bytes()).hexdigest()
-            if h_det != h_stk:
-                sys.stderr.write(f"PARITY MISMATCH: detour={h_det} stock={h_stk}\n")
-                return 2
-            parity_msg = f" parity=EXACT (stock={dt_stock:.2f}s)"
+            if res.returncode != 0:
+                sys.stderr.write(f"Detoured compile failed ({mw_ver}, rc={res.returncode}):\n{res.stderr}\n{res.stdout}\n")
+                return res.returncode
 
-        sys.stderr.write(
-            f"[{mw_ver}] captured {len(clean_trace.splitlines())} trace lines in {dt:.2f}s -> {args.out_trace}{parity_msg}\n"
-        )
+            raw_trace = (td_path / "raw.trace").read_text(errors="replace") if (td_path / "raw.trace").exists() else ""
+            clean_trace = backfill_mangled_names(raw_trace)
+            if mw_ver == "Wii/1.1":  # register pools, node flags and opcode table are Wii/1.1's
+                clean_trace = resolve_wii_pcode(normalize_select_masks(clean_trace))
+            out_trace.parent.mkdir(parents=True, exist_ok=True)
+            out_trace.write_text(clean_trace)
+
+            det_bytes = (td_path / "detour.o").read_bytes()
+            if args.out_obj and out_trace == args.out_trace:
+                args.out_obj.parent.mkdir(parents=True, exist_ok=True)
+                args.out_obj.write_bytes(det_bytes)
+            if args.unit and out_trace.suffix == ".trace":
+                # A saved trace trace.load can open: PREFIX.trace/.o/.source/.manifest.json.
+                prefix = out_trace.with_suffix("")
+
+                def sibling(ext: str) -> Path:  # PREFIX + ext (PREFIX may itself hold a dot: OUT.forced)
+                    return prefix.parent / (prefix.name + ext)
+
+                sibling(".o").write_bytes(det_bytes)
+                src_text = (args.project / src_rel).read_text(errors="replace")
+                sibling(".source").write_text(src_text)
+                unit_clean = args.unit.removesuffix(".o")
+                asm = sorted(args.project.glob(f"build/*/asm/{unit_clean}.s"))
+                compilation = {
+                    "version": "Wii_1_0RC1" if mw_ver == "Wii/1.1" else mw_ver.replace("/", "_").replace(".", "_"),
+                    "compiler": mw_ver,
+                    "source": str((args.project / src_rel).resolve()),
+                    "object_sha256": hashlib.sha256(det_bytes).hexdigest(),
+                    "source_sha256": hashlib.sha256(src_text.encode()).hexdigest(),
+                }
+                if asm:
+                    compilation["target_asm"] = str(asm[0].resolve())
+                sibling(".manifest.json").write_text(json.dumps(
+                    {"format_version": 1, "compilation": compilation,
+                     "trace_sha256": hashlib.sha256(clean_trace.encode()).hexdigest()}, indent=1))
+
+            parity_msg = ""
+            if verify_parity:
+                r_stock, dt_stock = run_docker_compile(
+                    stock_exe, workspace, td_path, src_in_container, "stock.o", cflags, None,
+                    timeout=args.timeout,
+                )
+                if r_stock.returncode != 0:
+                    sys.stderr.write(f"Stock compile failed (rc={r_stock.returncode}):\n{r_stock.stderr}\n")
+                    return r_stock.returncode
+                h_det = hashlib.sha256(det_bytes).hexdigest()
+                h_stk = hashlib.sha256((td_path / "stock.o").read_bytes()).hexdigest()
+                if h_det != h_stk:
+                    sys.stderr.write(f"PARITY MISMATCH: detour={h_det} stock={h_stk}\n")
+                    return 2
+                parity_msg = f" parity=EXACT (stock={dt_stock:.2f}s)"
+
+            sys.stderr.write(
+                f"[{mw_ver}] captured {len(clean_trace.splitlines())} trace lines in {dt:.2f}s -> {out_trace}{parity_msg}\n"
+            )
+        return 0
+
+    rc = capture(args.out_trace, args.force_order)
+    if rc:
+        return rc
+
+    if args.force_why:
+        return force_why(args, mw_ver, capture)
 
     if args.out_snapshots:
         if str(HERE) not in sys.path:

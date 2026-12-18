@@ -253,6 +253,11 @@ class Trace:
         node must be coloured after (`requirements`); if not, the nodes no order colours (`stuck`, `blocked`)."""
         return self._call('trace.why', function, class_, wants=wants or {}, text=text)
 
+    def check(self, function, class_=None, wants=None, text=False):
+        """A forced capture (capture.py --force-order, from why's `force`) against the target: `verdict` EXACT (the
+        forced order gives the target's instructions), DIFFERS, or NOT FORCED."""
+        return self._call('trace.check', function, class_, wants=wants or {}, text=text)
+
     def nodes(self, function, nodes=None, class_=None, wants=None, text=False):
         """Each node's provenance (default: the wrong ones): variable, degree, cost, coalescing, defining PCode
         with source lines, our colour and the target's."""

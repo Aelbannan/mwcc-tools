@@ -125,6 +125,32 @@ static int32_t g_in_post_alloc = 0;
 static char g_buf[16384];
 static uint32_t g_buf_len = 0;
 
+/*
+ * Forced select orders (`MWCC_ORACLE_FORCE_ORDER`): entries separated by ';', each
+ * `LINK CLASS ROUND v,v,...` -- a function's link name, a register class number, the
+ * index of the colouring round of that class within the function (0 = first), and
+ * vregs in the order select should colour them (the simplify stack from its head).
+ * The listed nodes on the stack are put in that order in the slots they occupy;
+ * the others keep theirs. Diagnostic only: it makes the compiler colour in an order
+ * a model asks for, so the object shows what that order gives.
+ */
+#define FORCE_SPEC_LEN 32768
+#define FORCE_MAX_STACK 8192
+#define FORCE_MAX_VREG 32768
+static char g_force_spec[FORCE_SPEC_LEN];
+static uint32_t g_force_len = 0;
+static int32_t g_force_truncated = 0;
+static const char *g_current_link = (const char *)0;
+/* Each outer-driver call's index in the compile: `ra.before seq=`, and `#SEQ` in place of a link name in
+ * a force entry (a function's mangled name may not be cached yet when it is coloured). */
+static uint32_t g_func_seq = 0;
+static uint32_t g_current_seq = 0;
+static uint32_t g_fn_round[5];
+static uint32_t g_force_stack[FORCE_MAX_STACK];
+static uint32_t g_force_slots[FORCE_MAX_STACK];
+static uint32_t g_force_by_rank[FORCE_MAX_STACK];
+static int16_t g_force_rank[FORCE_MAX_VREG];
+
 #define INVALID_HANDLE_VAL ((HANDLE)(uintptr_t)0xFFFFFFFFu)
 #define GENERIC_WRITE_FLAG 0x40000000u
 #define FILE_SHARE_RW      0x00000003u
@@ -269,6 +295,17 @@ static void ensure_init(void) {
                 trace_path = p + 23;
             } else if (str_eq(p, "MWCC_ORACLE_SCHEDULE=1")) {
                 g_trace_schedule = 1;
+            } else if (starts_with(p, "MWCC_ORACLE_FORCE_ORDER=")) {
+                const char *v = p + 24;
+                uint32_t n = 0;
+                while (v[n] != '\0' && n + 1 < FORCE_SPEC_LEN) {
+                    g_force_spec[n] = v[n];
+                    n++;
+                }
+                g_force_spec[n] = '\0';
+                /* A spec that does not fit is not applied: a cut list would force a wrong order. */
+                g_force_len = v[n] == '\0' ? n : 0;
+                g_force_truncated = v[n] != '\0';
             }
             while (*p != '\0') p++;
             p++;
@@ -440,6 +477,8 @@ static void emit_func_marker(const char *tag, void *func_obj) {
     put_str_safe(link ? link : base, 512);
     put_str(" obj=");
     put_hex(canon);
+    put_str(" seq=");
+    put_u32(g_current_seq);
     put_ch('\n');
     emit_pcode_blocks();
     put_str("ra.end\n");
@@ -455,11 +494,25 @@ void hook_outer_driver(void *func_obj) {
     }
 
     void *prev_obj = g_current_func_obj;
+    const char *prev_link = g_current_link;
+    uint32_t prev_seq = g_current_seq;
+    g_current_seq = g_func_seq++;
+    uint32_t prev_rounds[5];
+    for (uint32_t i = 0; i < 5; i++) {
+        prev_rounds[i] = g_fn_round[i];
+        g_fn_round[i] = 0;
+    }
     g_current_func_obj = func_obj;
+    {
+        uint32_t canon = resolve_canonical_obj((uint32_t)(uintptr_t)func_obj);
+        const char *link = read_link_name(canon);
+        g_current_link = link ? link : read_base_name(canon);
+    }
     g_in_post_alloc = 0;
     g_sched_block_seq = 0;
     if (g_pass_sites[0].site != 0) emit_pass("colorinstructions", 0, (const uint32_t *)0);
     emit_func_marker("ra.before", func_obj);
+    if (g_force_truncated) put_str("ra.force error=spec_too_long\n");
     flush_buf();
 
     orig(func_obj);
@@ -468,6 +521,111 @@ void hook_outer_driver(void *func_obj) {
     emit_func_marker("ra.after", func_obj);
     flush_buf();
     g_current_func_obj = prev_obj;
+    g_current_link = prev_link;
+    g_current_seq = prev_seq;
+    for (uint32_t i = 0; i < 5; i++) g_fn_round[i] = prev_rounds[i];
+}
+
+/* The forced entry for this function, class and round: its order list (or 0). */
+static const char *force_entry(uint32_t cls, uint32_t round) {
+    if (g_force_len == 0) return (const char *)0;
+    const char *p = g_force_spec;
+    while (*p) {
+        while (*p == ';' || *p == ' ') p++;
+        if (!*p) break;
+        const char *name = p;
+        while (*p && *p != ' ' && *p != ';') p++;
+        uint32_t name_len = (uint32_t)(p - name);
+        uint32_t fields[2] = {0, 0};
+        int ok = 1;
+        for (int f = 0; f < 2; f++) {
+            if (*p != ' ') { ok = 0; break; }
+            while (*p == ' ') p++;
+            if (*p < '0' || *p > '9') { ok = 0; break; }
+            while (*p >= '0' && *p <= '9') fields[f] = fields[f] * 10 + (uint32_t)(*p++ - '0');
+        }
+        if (ok && *p == ' ') {
+            while (*p == ' ') p++;
+            int named = 0;
+            if (name_len > 1 && name[0] == '#') {
+                uint32_t seq = 0, i = 1;
+                while (i < name_len && name[i] >= '0' && name[i] <= '9') seq = seq * 10 + (uint32_t)(name[i++] - '0');
+                named = i == name_len && seq == g_current_seq;
+            } else if (g_current_link) {
+                uint32_t i = 0;
+                while (i < name_len && g_current_link[i] == name[i]) i++;
+                named = i == name_len && g_current_link[i] == '\0';
+            }
+            if (named && fields[0] == cls && fields[1] == round) {
+                return p;
+            }
+        }
+        while (*p && *p != ';') p++;
+    }
+    return (const char *)0;
+}
+
+/* Reorder the simplify stack per a forced entry; returns the new head. */
+static uint32_t apply_force(uint32_t head, const char *list, uint32_t cls, uint32_t round) {
+    uint32_t nodes_base = *(const uint32_t *)(uintptr_t)g_cfg.addr_ig_nodes;
+    uint32_t stride = g_cfg.node_stride;
+    uint32_t n = 0;
+    uint32_t cur = head;
+    while (cur != 0 && n < FORCE_MAX_STACK) {
+        g_force_stack[n++] = cur;
+        cur = *(const uint32_t *)(uintptr_t)(cur + 0x00);
+    }
+    put_str("ra.force cls=");
+    put_u32(cls);
+    put_str(" round=");
+    put_u32(round);
+    if (cur != 0 || nodes_base == 0 || stride == 0) {
+        put_str(" error=stack\n");
+        return head;
+    }
+    for (uint32_t v = 0; v < FORCE_MAX_VREG; v++) g_force_rank[v] = -3;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t v = (g_force_stack[i] - nodes_base) / stride;
+        if (v < FORCE_MAX_VREG) g_force_rank[v] = -1;
+    }
+    uint32_t listed = 0, present = 0, rank = 0;
+    const char *p = list;
+    while (*p >= '0' && *p <= '9') {
+        uint32_t v = 0;
+        while (*p >= '0' && *p <= '9') v = v * 10 + (uint32_t)(*p++ - '0');
+        if (*p == ',') p++;
+        listed++;
+        if (v < FORCE_MAX_VREG && g_force_rank[v] == -1) {
+            g_force_rank[v] = (int16_t)rank;
+            g_force_by_rank[rank] = nodes_base + v * stride;
+            rank++;
+            present++;
+        }
+    }
+    uint32_t slots = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t v = (g_force_stack[i] - nodes_base) / stride;
+        if (v < FORCE_MAX_VREG && g_force_rank[v] >= 0) g_force_slots[slots++] = i;
+    }
+    uint32_t moved = 0;
+    for (uint32_t k = 0; k < slots; k++) {
+        uint32_t i = g_force_slots[k];
+        if (g_force_stack[i] != g_force_by_rank[k]) moved++;
+        g_force_stack[i] = g_force_by_rank[k];
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        *(uint32_t *)(uintptr_t)(g_force_stack[i] + 0x00) = i + 1 < n ? g_force_stack[i + 1] : 0;
+    }
+    put_str(" stack=");
+    put_u32(n);
+    put_str(" listed=");
+    put_u32(listed);
+    put_str(" present=");
+    put_u32(present);
+    put_str(" moved=");
+    put_u32(moved);
+    put_ch('\n');
+    return n ? g_force_stack[0] : head;
 }
 
 __attribute__((cdecl))
@@ -494,6 +652,7 @@ int32_t hook_select_colors(void *stack_head) {
     uint32_t claim_cnt = ((const uint32_t *)(uintptr_t)g_cfg.addr_claim_count)[ucls];
     uint32_t k = vol_cnt + claim_cnt;
     uint32_t round_id = g_round_seq++;
+    uint32_t fn_round = g_fn_round[ucls]++;
 
     /* 1. ra.graph (mwcc-tools compatible) */
     put_str("ra.graph cls=");
@@ -614,6 +773,14 @@ int32_t hook_select_colors(void *stack_head) {
                 edge_guard++;
             }
             put_ch('\n');
+        }
+    }
+
+    /* Forced select order: reorder before ra.order, so the trace shows the order select used. */
+    {
+        const char *list = force_entry(ucls, fn_round);
+        if (list) {
+            stack_head = (void *)(uintptr_t)apply_force((uint32_t)(uintptr_t)stack_head, list, ucls, fn_round);
         }
     }
 

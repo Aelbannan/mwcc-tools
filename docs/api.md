@@ -560,6 +560,27 @@ Result:
 | `result` | `any` | **required** |
 | `text` | `[string]` |  |
 
+#### `trace.check`
+
+a forced capture (capture.py --force-order, from trace.why's `force`) against the target: whether the forced select order gives the target's instructions.
+
+Parameters:
+
+| field | type | |
+|---|---|---|
+| `trace` | `string` | **required**; The loaded trace. |
+| `function` | `string` |  |
+| `class` | `string` | GPR (default), FPR, VR or CR. |
+| `wants` | `{string: any}` | Registers the target has, by vreg (`{"35": "r31"}`), over or in place of the target asm's. |
+| `text` | `boolean` | Give the report's lines (`text`). |
+
+Result:
+
+| field | type | |
+|---|---|---|
+| `result` | `any` | **required** |
+| `text` | `[string]` |  |
+
 #### `trace.nodes`
 
 each node's provenance: its variable, degree, cost, coalescing, the PCode defining it (with source lines), our colour and the target's.
